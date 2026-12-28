@@ -34,7 +34,9 @@ ESP32 firmware reads temperature and humidity from a DHT22 sensor and publishes 
 
 ## Demo
 
-Watch the system demo video at [./media/demo.mp4](./media/demo.mp4) (or raw on GitHub once pushed: `https://github.com/ThebeLedwaba/AgriEdge/raw/master/media/demo.mp4`).
+[![AgriEdge ESP32 hardware demo preview](./media/demo-preview.gif)](./media/demo.mp4)
+
+[Watch full 720p demo video (`media/demo.mp4`, 6.5 MB)](./media/demo.mp4) — shows the ESP32 reading DHT22 sensor data, driving the 16x2 I2C LCD, and updating status LEDs in real time.
 
 ## Repository Structure
 
@@ -56,7 +58,8 @@ AgriEdge/
 │   ├── technical-report.pdf
 │   └── project-presentation.pptx
 └── media/                     # Recorded hardware/dashboard demo
-    └── demo.mp4
+    ├── demo-preview.gif       # Animated README preview
+    └── demo.mp4               # Compressed 720p demo video (6.5 MB)
 ```
 
 Quick links: [./firmware](./firmware) · [./backend](./backend) · [./dashboard](./dashboard) · [./docs](./docs) · [./media](./media)
