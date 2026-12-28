@@ -65,8 +65,6 @@ Quick links: [./firmware](./firmware) · [./backend](./backend) · [./dashboard]
 
 Follow the step-by-step setup instructions in [./docs/INSTALL.md](./docs/INSTALL.md).
 
-> **Note:** `docs/INSTALL.md` and `docs/ARCHITECTURE.md` currently reference the previous directory names (`Final code c++/`, `greenhouse-backend/`, `greenhouse-dashboard/`). Map them to `./firmware`, `./backend`, and `./dashboard`.
-
 ### Backend API Endpoints (`backend/server.js`)
 
 | Method | Endpoint | Description |
@@ -91,10 +89,9 @@ Follow the step-by-step setup instructions in [./docs/INSTALL.md](./docs/INSTALL
 
 ## Production Hardening Roadmap
 
-- **Full `mqttCallback` command dispatch**: `firmware/sketch_may17a.ino` now defines a bounded, null-terminated `mqttCallback` that safely logs and parses incoming JSON on `greenhouse/control`, avoiding the previous linker error. Next step: wire up `buzzer`, `buzzer_auto`, `led`, `led_auto`, `threshold_temp`, `threshold_hum`, and `lcd_message` handlers and include `thr_temp`, `thr_hum`, `wifi_rssi`, `uptime`, and `free_heap` in published telemetry.
+- **Full `mqttCallback` command dispatch**: `firmware/sketch_may17a.ino` defines a bounded, null-terminated `mqttCallback` that safely parses and dispatches control commands from `greenhouse/control` (`buzzer`, `buzzer_auto`, `led`, `led_auto`, `threshold_temp`, `threshold_hum`, `lcd_message` / `lcd`, `lcd_clear`) and publishes `thr_temp`, `thr_hum`, `buzzer_manual`, `led_manual`, `wifi_rssi`, `uptime`, and `free_heap` telemetry.
 - **TLS & authentication**: Replace unencrypted `mqtt://` (`1883`) and `ws://` (`9001`) connections with TLS (`mqtts://` / `wss://`), broker username/password or client certificates, API authentication, and environment-based configuration (removing hardcoded broker IPs from `backend/server.js` and `dashboard/src/components/GreenhouseDashboard.jsx`).
-- **Dynamic thresholds & alignment**: Make firmware thresholds configurable at runtime (persisted in NVS/Preferences) and align the firmware default alert threshold (`17.0°C` currently) with the dashboard default (`32.0°C`).
-- **Backend & dashboard hygiene**: Normalize SQLite timestamp comparisons in `backend/server.js` (`datetime(timestamp)` vs. ISO-8601 strings), fix `AudioContext` reuse in `GreenhouseDashboard.jsx`, and update `.github/workflows/ci.yml` to target `master` and the new directory paths.
+- **Dynamic threshold persistence**: Firmware thresholds now default to `30.0°C` / `40.0%` (aligned with the dashboard) and update dynamically at runtime via MQTT. Next step: persist updated thresholds across reboots using ESP32 NVS/`Preferences`.
 
 ## License
 

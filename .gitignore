@@ -38,7 +38,7 @@ yarn-error.log*
 *.hex
 *.o
 
-# Arduino sketches (use Final code c++/ instead)
+# Legacy Arduino sketches folder (use firmware/ instead)
 code/
 
 # OS

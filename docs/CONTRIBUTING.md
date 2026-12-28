@@ -5,21 +5,22 @@ We welcome contributions to the Greenhouse Monitoring & Control System!
 ## Getting Started
 
 1. Fork the repository
-2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/Microsystems-Dash.git`
+2. Clone your fork: `git clone https://github.com/ThebeLedwaba/AgriEdge.git`
 3. Create a branch for your feature: `git checkout -b feature/your-feature-name`
-4. Follow the setup instructions in [INSTALL.md](INSTALL.md)
+4. Follow the setup instructions in [INSTALL.md](./INSTALL.md)
 
 ## Development Guidelines
 
 ## Code Quality
-- Run linter before committing: `cd greenhouse-dashboard && npm run lint`
+- Run linter before committing: `cd dashboard && npm run lint`
 - Use consistent formatting (2 spaces for JavaScript, 2 spaces for C++)
 - Write meaningful variable/function names
 - Add comments for complex logic
 
 ### Testing
 - Test changes locally before submitting PRs
-- Test on actual ESP32 hardware for firmware changes
+- Test on actual ESP32 hardware for firmware changes (`./firmware/sketch_may17a.ino`)
+- Verify backend syntax/API in `./backend` and dashboard build in `./dashboard`
 - Verify MQTT connectivity and data flow
 - Test hardware controls (buzzer, LEDs, LCD)
 - Check offline scenarios (WiFi disconnection)
@@ -64,7 +65,8 @@ Describe:
 ## Questions?
 
 - Check existing issues and discussions
-- Review [README.md](README.md) and [INSTALL.md](INSTALL.md)
+- Review [README.md](../README.md), [INSTALL.md](./INSTALL.md), and [ARCHITECTURE.md](./ARCHITECTURE.md)
+- Demo recording is located in [media/demo.mp4](../media/demo.mp4)
 - Create a discussion for questions
 
 ## Code of Conduct

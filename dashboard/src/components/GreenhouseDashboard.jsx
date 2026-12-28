@@ -43,20 +43,22 @@ export default function GreenhouseDashboard() {
   const [showAnalytics, setShowAnalytics] = useState(false);
 
   // Live hardware states (from MQTT)
-  const [liveThrTemp, setLiveThrTemp] = useState(32.0);
+  const [liveThrTemp, setLiveThrTemp] = useState(30.0);
   const [liveThrHum, setLiveThrHum] = useState(40.0);
 
   // Local draft states for inputs
-  const [draftThrTemp, setDraftThrTemp] = useState("32");
+  const [draftThrTemp, setDraftThrTemp] = useState("30");
   const [draftThrHum, setDraftThrHum] = useState("40");
 
   const [lcdMsg, setLcdMsg] = useState("");
   const [buzzerOn, setBuzzerOn] = useState(false);
   const [ledRed, setLedRed] = useState(false);
   const [ledGreen, setLedGreen] = useState(true);
+  const [secondsAgo, setSecondsAgo] = useState(null);
 
   const clientRef = useRef(null);
   const beepIntervalRef = useRef(null);
+  const audioCtxRef = useRef(null);
 
   // --------------------------------------------------------------------------
   // Load historical data from backend on mount
@@ -127,21 +129,55 @@ export default function GreenhouseDashboard() {
   };
 
   // --------------------------------------------------------------------------
-  // Helper to play a short beep
+  // Helper to play a short beep (reuses a single AudioContext)
   // --------------------------------------------------------------------------
   const playBeep = () => {
     try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+
+      if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+
       const osc = ctx.createOscillator();
       osc.type = "square";
       osc.frequency.setValueAtTime(800, ctx.currentTime);
       osc.connect(ctx.destination);
+      osc.onended = () => {
+        osc.disconnect();
+      };
       osc.start();
       osc.stop(ctx.currentTime + 0.15);
-    } catch (err) {
+    } catch {
       // Audio not supported or blocked
     }
   };
+
+  // Close AudioContext on unmount
+  useEffect(() => {
+    return () => {
+      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
+        audioCtxRef.current.close().catch(() => {});
+      }
+      audioCtxRef.current = null;
+    };
+  }, []);
+
+  // Track elapsed seconds since last MQTT reading outside render
+  useEffect(() => {
+    if (!lastSeen) return;
+
+    const interval = setInterval(() => {
+      setSecondsAgo(Math.max(0, Math.round((Date.now() - lastSeen.getTime()) / 1000)));
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [lastSeen]);
 
   // --------------------------------------------------------------------------
   // MQTT connection & message handling
@@ -156,10 +192,12 @@ export default function GreenhouseDashboard() {
     });
 
     client.on("message", (topic, message) => {
+      if (topic !== TOPIC_DATA) return;
       try {
         const parsed = JSON.parse(message.toString());
         setData(parsed);
         setLastSeen(new Date());
+        setSecondsAgo(0);
 
         if (parsed.thr_temp !== undefined) setLiveThrTemp(parsed.thr_temp);
         if (parsed.thr_hum !== undefined) setLiveThrHum(parsed.thr_hum);
@@ -303,9 +341,9 @@ export default function GreenhouseDashboard() {
             </p>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
-            {lastSeen && (
+            {lastSeen && secondsAgo !== null && (
               <span style={{ fontSize: "0.75rem", color: "#64748b" }}>
-                Updated {Math.round((Date.now() - lastSeen) / 1000)}s ago
+                Updated {secondsAgo}s ago
               </span>
             )}
             {dbConnected && (
@@ -539,7 +577,7 @@ export default function GreenhouseDashboard() {
                 <h3 style={{ margin: "0 0 1rem", fontSize: "0.85rem", color: "#94a3b8" }}>
                   Alert Distribution (Last 7 Days)
                 </h3>
-                {alertDistribution ? (
+                {alertDistribution && alertDistribution.total_readings > 0 ? (
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
                     <ResponsiveContainer width="100%" height={250}>
                       <PieChart>
@@ -549,9 +587,9 @@ export default function GreenhouseDashboard() {
                               name: "Normal",
                               value:
                                 alertDistribution.total_readings -
-                                alertDistribution.alert_readings,
+                                (alertDistribution.alert_readings ?? 0),
                             },
-                            { name: "Alert", value: alertDistribution.alert_readings },
+                            { name: "Alert", value: alertDistribution.alert_readings ?? 0 },
                           ]}
                           cx="50%"
                           cy="50%"

@@ -38,6 +38,18 @@ float avgTemp = 0, avgHum = 0;
 int   readings = 0;
 bool  avgReady = false;
 
+// --- Runtime Threshold & Control State ---
+float thrTemp = 30.0;
+float thrHum  = 40.0;
+bool  buzzerManual  = false;
+bool  buzzerState   = false;
+bool  ledManual     = false;
+bool  ledRedState   = false;
+bool  ledGreenState = false;
+bool  lcdMsgActive  = false;
+unsigned long lcdMsgUntil = 0;
+char  lcdMsgText[17] = "";
+
 unsigned long lastRead = 0;
 
 // --- WiFi Connection ---
@@ -83,19 +95,78 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
-  if (strcmp(topic, TOPIC_CONTROL) == 0) {
-    StaticJsonDocument<256> doc;
-    DeserializationError err = deserializeJson(doc, message);
-    if (err) {
-      Serial.print("Failed to parse control JSON: ");
-      Serial.println(err.c_str());
-      return;
-    }
+  if (strcmp(topic, TOPIC_CONTROL) != 0) {
+    return;
+  }
 
-    const char* command = doc["command"] | "";
-    Serial.print("Received control command: ");
+  StaticJsonDocument<256> doc;
+  DeserializationError err = deserializeJson(doc, message);
+  if (err) {
+    Serial.print("Failed to parse control JSON: ");
+    Serial.println(err.c_str());
+    return;
+  }
+
+  const char* command = doc["command"] | "";
+  if (command[0] == '\0') {
+    Serial.println("Missing control command field");
+    return;
+  }
+
+  if (strcmp(command, "buzzer") == 0) {
+    if (doc["value"].is<bool>()) {
+      buzzerManual = true;
+      buzzerState  = doc["value"].as<bool>();
+      digitalWrite(BUZZER, buzzerState ? HIGH : LOW);
+    }
+  } else if (strcmp(command, "buzzer_auto") == 0) {
+    buzzerManual = false;
+  } else if (strcmp(command, "led") == 0) {
+    ledManual     = true;
+    ledRedState   = doc["red"] | false;
+    ledGreenState = doc["green"] | false;
+    digitalWrite(LED_RED,   ledRedState ? HIGH : LOW);
+    digitalWrite(LED_GREEN, ledGreenState ? HIGH : LOW);
+  } else if (strcmp(command, "led_auto") == 0) {
+    ledManual = false;
+  } else if (strcmp(command, "threshold_temp") == 0) {
+    if (doc["value"].is<float>() || doc["value"].is<int>()) {
+      float nextTemp = doc["value"].as<float>();
+      if (isfinite(nextTemp) && nextTemp >= -10.0f && nextTemp <= 80.0f) {
+        thrTemp = nextTemp;
+      } else {
+        Serial.println("threshold_temp out of range (-10 to 80 C)");
+      }
+    }
+  } else if (strcmp(command, "threshold_hum") == 0) {
+    if (doc["value"].is<float>() || doc["value"].is<int>()) {
+      float nextHum = doc["value"].as<float>();
+      if (isfinite(nextHum) && nextHum >= 0.0f && nextHum <= 100.0f) {
+        thrHum = nextHum;
+      } else {
+        Serial.println("threshold_hum out of range (0 to 100%)");
+      }
+    }
+  } else if (strcmp(command, "lcd_message") == 0 || strcmp(command, "lcd") == 0) {
+    const char* text = doc["value"] | "";
+    if (text[0] != '\0') {
+      strncpy(lcdMsgText, text, 16);
+      lcdMsgText[16] = '\0';
+      lcdMsgActive = true;
+      lcdMsgUntil  = millis() + 5000UL;
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Dashboard Msg:");
+      lcd.setCursor(0, 1);
+      lcd.print(lcdMsgText);
+    }
+  } else if (strcmp(command, "lcd_clear") == 0) {
+    lcdMsgActive = false;
+    lcdMsgText[0] = '\0';
+    lcd.clear();
+  } else {
+    Serial.print("Unknown control command: ");
     Serial.println(command);
-    // TODO: Dispatch control commands (buzzer, led, threshold_temp, threshold_hum, lcd_message)
   }
 }
 
@@ -196,29 +267,51 @@ void loop() {
         avgReady = true;
       }
 
-      bool alert = (t > 17.0 || h < 40.0);
-      digitalWrite(LED_RED,   alert ? HIGH : LOW);
-      digitalWrite(LED_GREEN, alert ? LOW  : HIGH);
-      digitalWrite(BUZZER,    alert ? HIGH : LOW);
+      bool alert = (t > thrTemp || h < thrHum);
+      if (ledManual) {
+        digitalWrite(LED_RED,   ledRedState ? HIGH : LOW);
+        digitalWrite(LED_GREEN, ledGreenState ? HIGH : LOW);
+      } else {
+        digitalWrite(LED_RED,   alert ? HIGH : LOW);
+        digitalWrite(LED_GREEN, alert ? LOW  : HIGH);
+      }
+      if (buzzerManual) {
+        digitalWrite(BUZZER, buzzerState ? HIGH : LOW);
+      } else {
+        digitalWrite(BUZZER, alert ? HIGH : LOW);
+      }
 
       // Publish to MQTT
       if (mqtt.connected()) {
-        StaticJsonDocument<200> doc;
-        doc["temperature"] = round(t * 10) / 10.0;
-        doc["humidity"]    = round(h);
-        doc["avg_temp"]    = round(avgTemp * 10) / 10.0;
-        doc["avg_hum"]     = round(avgHum);
-        doc["alert"]       = alert;
-        doc["button"]      = (buttonState == LOW) ? 1 : 0;
+        StaticJsonDocument<384> doc;
+        doc["temperature"]   = round(t * 10) / 10.0;
+        doc["humidity"]      = round(h);
+        doc["avg_temp"]      = round(avgTemp * 10) / 10.0;
+        doc["avg_hum"]       = round(avgHum);
+        doc["alert"]         = alert;
+        doc["button"]        = (buttonState == LOW) ? 1 : 0;
+        doc["thr_temp"]      = thrTemp;
+        doc["thr_hum"]       = thrHum;
+        doc["buzzer_manual"] = buzzerManual;
+        doc["led_manual"]    = ledManual;
+        doc["wifi_rssi"]     = WiFi.RSSI();
+        doc["uptime"]        = millis() / 1000UL;
+        doc["free_heap"]     = ESP.getFreeHeap() / 1024;
 
-        char payload[200];
-        serializeJson(doc, payload);
+        char payload[384];
+        serializeJson(doc, payload, sizeof(payload));
         mqtt.publish(MQTT_TOPIC, payload);
         Serial.print("Published: "); Serial.println(payload);
       }
 
-      // Only update live display if button not held
-      if (buttonState == HIGH) {
+      // Expire temporary dashboard LCD message after 5 seconds
+      if (lcdMsgActive && (long)(millis() - lcdMsgUntil) >= 0) {
+        lcdMsgActive = false;
+        lcdMsgText[0] = '\0';
+      }
+
+      // Only update live display if button not held and no temporary message is active
+      if (buttonState == HIGH && !lcdMsgActive) {
         lcd.setCursor(0, 0);
         lcd.print("Now:"); lcd.print(t, 1); lcd.print("C "); lcd.print(h, 0); lcd.print("%  ");
         lcd.setCursor(0, 1);

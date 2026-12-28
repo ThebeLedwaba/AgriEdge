@@ -14,7 +14,7 @@ const PORT = 3001;
 // ---------------------------------------------------------------------------
 // Database setup
 // ---------------------------------------------------------------------------
-const db = new Database("greenhouse.db");
+const db = new Database(path.join(__dirname, "greenhouse.db"));
 db.pragma("journal_mode = WAL");
 
 db.exec(`
@@ -116,7 +116,7 @@ app.get("/api/stats", (req, res) => {
           AVG(humidity) as avg_hum,
           SUM(alert) as total_alerts
         FROM readings
-        WHERE timestamp > datetime('now', '-24 hours')
+        WHERE datetime(timestamp) > datetime('now', '-24 hours')
       `)
       .get();
     res.json(stats);
@@ -135,7 +135,7 @@ app.get("/api/history/range", (req, res) => {
 
   try {
     const rows = db
-      .prepare("SELECT * FROM readings WHERE timestamp BETWEEN ? AND ? ORDER BY id ASC")
+      .prepare("SELECT * FROM readings WHERE datetime(timestamp) BETWEEN datetime(?) AND datetime(?) ORDER BY id ASC")
       .all(start, end);
     res.json(rows);
   } catch (err) {
@@ -145,11 +145,15 @@ app.get("/api/history/range", (req, res) => {
 
 // Delete old data
 app.delete("/api/history/cleanup", (req, res) => {
-  const days = parseInt(req.query.days) || 30;
+  const parsedDays = req.query.days === undefined ? 30 : Number.parseInt(req.query.days, 10);
+  if (!Number.isInteger(parsedDays) || parsedDays <= 0) {
+    return res.status(400).json({ error: "days must be a positive integer" });
+  }
+  const days = parsedDays;
 
   try {
     const result = db
-      .prepare("DELETE FROM readings WHERE timestamp < datetime('now', ? || ' days')")
+      .prepare("DELETE FROM readings WHERE datetime(timestamp) < datetime('now', ? || ' days')")
       .run(`-${days}`);
     res.json({ deleted: result.changes, message: `Deleted records older than ${days} days` });
   } catch (err) {
@@ -185,7 +189,7 @@ app.get("/api/visualization/hourly", (req, res) => {
           MAX(humidity) as max_hum,
           SUM(alert) as alert_count
         FROM readings
-        WHERE timestamp > datetime('now', '-24 hours')
+        WHERE datetime(timestamp) > datetime('now', '-24 hours')
         GROUP BY strftime('%Y-%m-%dT%H:00:00Z', timestamp)
         ORDER BY hour ASC
       `)
@@ -212,7 +216,7 @@ app.get("/api/visualization/daily", (req, res) => {
           SUM(alert) as alert_count,
           COUNT(*) as reading_count
         FROM readings
-        WHERE timestamp > datetime('now', '-30 days')
+        WHERE datetime(timestamp) > datetime('now', '-30 days')
         GROUP BY date(timestamp)
         ORDER BY day ASC
       `)
@@ -230,13 +234,13 @@ app.get("/api/visualization/alert-distribution", (req, res) => {
       .prepare(`
         SELECT 
           COUNT(*) as total_readings,
-          SUM(alert) as alert_readings,
-          ROUND(CAST(SUM(alert) AS FLOAT) / CAST(COUNT(*) AS FLOAT) * 100, 2) as alert_percentage
+          COALESCE(SUM(alert), 0) as alert_readings,
+          COALESCE(ROUND(CAST(SUM(alert) AS FLOAT) / NULLIF(COUNT(*), 0) * 100, 2), 0) as alert_percentage
         FROM readings
-        WHERE timestamp > datetime('now', '-7 days')
+        WHERE datetime(timestamp) > datetime('now', '-7 days')
       `)
       .get();
-    res.json(row);
+    res.json(row ?? null);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -251,7 +255,7 @@ app.get("/api/visualization/temp-distribution", (req, res) => {
           ROUND(temperature, 0) as temp_bucket,
           COUNT(*) as count
         FROM readings
-        WHERE timestamp > datetime('now', '-24 hours')
+        WHERE datetime(timestamp) > datetime('now', '-24 hours')
         GROUP BY ROUND(temperature, 0)
         ORDER BY temp_bucket ASC
       `)
@@ -279,7 +283,7 @@ app.get("/api/visualization/threshold-breach", (req, res) => {
             ELSE 'normal'
           END as breach_type
         FROM readings
-        WHERE timestamp > datetime('now', '-24 hours')
+        WHERE datetime(timestamp) > datetime('now', '-24 hours')
           AND (temperature > thr_temp OR humidity < thr_hum)
         ORDER BY timestamp ASC
       `)
@@ -296,7 +300,7 @@ app.get("/api/visualization/current", (req, res) => {
     const row = db
       .prepare("SELECT * FROM readings ORDER BY id DESC LIMIT 1")
       .get();
-    res.json(row);
+    res.json(row ?? null);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

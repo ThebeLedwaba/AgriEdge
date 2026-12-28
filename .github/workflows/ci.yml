@@ -2,79 +2,99 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ master ]
   pull_request:
-    branches: [ main, develop ]
+    branches: [ master ]
 
 jobs:
-  frontend-lint:
+  backend:
     runs-on: ubuntu-latest
-    
-    steps:
-    - uses: actions/checkout@v3
-    
-    - name: Setup Node.js
-      uses: actions/setup-node@v3
-      with:
-        node-version: '18'
-    
-    - name: Install dependencies
-      run: cd greenhouse-dashboard && npm install
-    
-    - name: Run ESLint
-      run: cd greenhouse-dashboard && npm run lint
-      continue-on-error: true
-    
-    - name: Build frontend
-      run: cd greenhouse-dashboard && npm run build
+    defaults:
+      run:
+        working-directory: ./backend
 
-  backend-check:
-    runs-on: ubuntu-latest
-    
     steps:
-    - uses: actions/checkout@v3
-    
-    - name: Setup Node.js
-      uses: actions/setup-node@v3
-      with:
-        node-version: '18'
-    
-    - name: Install backend dependencies
-      run: cd greenhouse-backend && npm install
-    
-    - name: Verify server.js syntax
-      run: cd greenhouse-backend && node -c server.js
+      - uses: actions/checkout@v4
 
-  esp32-check:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install backend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Verify server.js syntax
+        run: node -c server.js
+
+      - name: Run backend build (if present)
+        run: npm run build --if-present
+
+  dashboard:
     runs-on: ubuntu-latest
-    
+    defaults:
+      run:
+        working-directory: ./dashboard
+
     steps:
-    - uses: actions/checkout@v3
-    
-    - name: Set up Arduino CLI
-      uses: arduino/setup-arduino-cli@v1
-    
-    - name: Install ESP32 board core
-      run: |
-        arduino-cli core install esp32:esp32 --additional-urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
-    
-    - name: Build ESP32 firmware
-      run: |
-        arduino-cli compile --fqbn esp32:esp32:esp32 "Final code c++/sketch_may17a.ino"
-      continue-on-error: true
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dashboard dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Build dashboard
+        run: npm run build
+
+  firmware:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 board core
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+
+      - name: Install required libraries
+        run: |
+          arduino-cli lib update-index
+          arduino-cli lib install "PubSubClient" "DHT sensor library" "Adafruit Unified Sensor" "LiquidCrystal I2C" "ArduinoJson"
+
+      - name: Compile ESP32 firmware
+        run: |
+          mkdir -p /tmp/sketch_may17a
+          cp ./firmware/sketch_may17a.ino /tmp/sketch_may17a/sketch_may17a.ino
+          arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/sketch_may17a
 
   security:
     runs-on: ubuntu-latest
-    
+
     steps:
-    - uses: actions/checkout@v3
-    
-    - name: Setup Node.js
-      uses: actions/setup-node@v3
-      with:
-        node-version: '18'
-    
-    - name: Check dependencies for vulnerabilities
-      run: |
-        cd greenhouse-backend && npm audit --production || true
-        cd ../greenhouse-dashboard && npm audit --production || true
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Audit backend production dependencies
+        working-directory: ./backend
+        run: npm audit --omit=dev || true
+
+      - name: Audit dashboard production dependencies
+        working-directory: ./dashboard
+        run: npm audit --omit=dev || true

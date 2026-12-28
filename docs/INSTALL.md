@@ -4,19 +4,19 @@
 
 ### 1. Clone the repository
 ```bash
-git clone https://github.com/YOUR_USERNAME/Microsystems-Dash.git
-cd Microsystems\ Dash
+git clone https://github.com/ThebeLedwaba/AgriEdge.git
+cd AgriEdge
 ```
 
 ### 2. Install all dependencies
 ```bash
 # Backend
-cd greenhouse-backend
+cd backend
 npm install
 cd ..
 
-# Frontend
-cd greenhouse-dashboard
+# Dashboard
+cd dashboard
 npm install
 cd ..
 ```
@@ -25,19 +25,19 @@ cd ..
 
 Edit these files with your MQTT broker IP address:
 
-**Backend** - `greenhouse-backend/server.js` (line ~9):
+**Backend** - `./backend/server.js`:
 ```javascript
 const BROKER_URL = "ws://YOUR_BROKER_IP:9001";
 ```
 
-**Frontend** - `greenhouse-dashboard/src/components/GreenhouseDashboard.jsx` (line ~15):
+**Dashboard** - `./dashboard/src/components/GreenhouseDashboard.jsx`:
 ```javascript
 const BROKER_URL = "ws://YOUR_BROKER_IP:9001";
 ```
 
 ### 4. Start the backend
 ```bash
-cd greenhouse-backend
+cd backend
 node server.js
 ```
 
@@ -45,7 +45,7 @@ You should see: `Connected to MQTT broker` and `Server listening on port 3001`
 
 ### 5. Start the frontend (in a new terminal)
 ```bash
-cd greenhouse-dashboard
+cd dashboard
 npm run dev
 ```
 
@@ -75,7 +75,7 @@ mosquitto -c /path/to/config.conf
 
 ### ESP32 Configuration
 
-Edit `Final code c++/sketch_may17a.ino`:
+Edit `./firmware/sketch_may17a.ino`:
 ```cpp
 // WiFi credentials
 const char* WIFI_SSID = "YOUR_SSID";
@@ -137,7 +137,7 @@ Upload to your board and monitor the Serial output (baud 115200) to confirm:
 
 ### Port already in use
 ```bash
-# Change PORT in greenhouse-backend/server.js
+# Change PORT in ./backend/server.js
 # Or kill existing process:
 
 # macOS/Linux
@@ -157,4 +157,4 @@ taskkill /PID <PID> /F
 - Deploy to production environment
 - Set up monitoring/alerting for threshold breaches
 
-See [README.md](../README.md) for full documentation.
+See [README.md](../README.md) for full documentation. Demo video: [demo.mp4](../media/demo.mp4).

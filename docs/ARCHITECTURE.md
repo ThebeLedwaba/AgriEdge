@@ -74,13 +74,13 @@ ESP32 Pin 22:  I2C SCL (LCD)
 **Configuration:**
 - Port 1883: Native MQTT
 - Port 9001: WebSocket
-- Broker IP: 192.168.0.177 (configurable)
+- Broker IP: `YOUR_BROKER_IP` (configurable)
 
 **Topics:**
 - `greenhouse/data`: Sensor readings (ESP32 -> Broker)
 - `greenhouse/control`: Commands (Dashboard -> Broker -> ESP32)
 
-### 3. Backend Layer (Express.js + SQLite)
+### 3. Backend Layer (`./backend`, Express.js + SQLite)
 
 **Responsibilities:**
 - Listen to MQTT messages on `greenhouse/data`
@@ -116,7 +116,7 @@ CREATE TABLE readings (
 - Concurrent access support
 - Persistent storage of all readings
 
-### 4. Frontend Layer (React + Vite)
+### 4. Dashboard Layer (`./dashboard`, React + Vite)
 
 **Responsibilities:**
 - Display real-time sensor data
@@ -132,10 +132,10 @@ Problem: MQTT messages overwrote user-typed threshold values.
 Solution: Separate states for device and user:
 ```javascript
 // Device state from ESP32
-const [liveThrTemp, setLiveThrTemp] = useState(32.0);
+const [liveThrTemp, setLiveThrTemp] = useState(30.0);
 
 // User input (draft)
-const [draftThrTemp, setDraftThrTemp] = useState("32");
+const [draftThrTemp, setDraftThrTemp] = useState("30");
 
 // Send only on user click, not on MQTT updates
 const handleSetThreshold = () => {
@@ -191,7 +191,7 @@ Dashboard displays result
 
 ### Historical Data Flow
 ```
-Frontend requests /api/readings
+Frontend requests /api/history
     ↓
 Backend queries SQLite
     ↓
@@ -219,10 +219,10 @@ Recharts renders visualization
 ### Development (Local Network)
 ```
 PC (WiFi 192.168.0.x)
-├── ESP32 connects to WiFi
-├── Mosquitto runs on PC (192.168.0.177:1883)
-├── Backend runs on PC (localhost:3001)
-└── Frontend runs on PC (localhost:5173)
+├── ESP32 connects to WiFi (./firmware/sketch_may17a.ino)
+├── Mosquitto runs on PC (YOUR_BROKER_IP:1883)
+├── Backend runs on PC (./backend, localhost:3001)
+└── Dashboard runs on PC (./dashboard, localhost:5173)
 ```
 
 ### Production Options
@@ -240,7 +240,7 @@ services:
     ports: [1883, 9001]
   
   backend:
-    image: node:18
+    image: node:22
     depends_on: [mqtt]
     environment:
       BROKER_URL: mqtt://mqtt:1883
