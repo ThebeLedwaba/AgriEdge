@@ -60,6 +60,45 @@ void connectWiFi() {
 // Forward declaration
 void mqttCallback(char* topic, byte* payload, unsigned int length);
 
+// --- MQTT Callback ---
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  if (topic == nullptr || payload == nullptr || length == 0) {
+    return;
+  }
+
+  // Copy payload into a bounded, null-terminated buffer
+  const unsigned int maxLen = 255;
+  unsigned int copyLen = (length < maxLen) ? length : maxLen;
+  char message[maxLen + 1];
+  memcpy(message, payload, copyLen);
+  message[copyLen] = '\0';
+
+  Serial.print("MQTT [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(message);
+
+  if (length > maxLen) {
+    Serial.println("MQTT payload truncated (exceeded 255 bytes)");
+    return;
+  }
+
+  if (strcmp(topic, TOPIC_CONTROL) == 0) {
+    StaticJsonDocument<256> doc;
+    DeserializationError err = deserializeJson(doc, message);
+    if (err) {
+      Serial.print("Failed to parse control JSON: ");
+      Serial.println(err.c_str());
+      return;
+    }
+
+    const char* command = doc["command"] | "";
+    Serial.print("Received control command: ");
+    Serial.println(command);
+    // TODO: Dispatch control commands (buzzer, led, threshold_temp, threshold_hum, lcd_message)
+  }
+}
+
 // --- MQTT Connection ---
 void connectMQTT() {
   int attempts = 0;

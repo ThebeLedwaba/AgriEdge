@@ -1,431 +1,101 @@
-# Smart Greenhouse Monitor
+# AgriEdge: Smart Greenhouse Monitor
 
-Real-time greenhouse monitoring system with bidirectional hardware control. ESP32 collects temperature/humidity via DHT22 sensors, publishes to MQTT broker, and React dashboard displays live charts with interactive threshold controls and hardware management.
+ESP32 firmware reads temperature and humidity from a DHT22 sensor and publishes over MQTT to a Mosquitto broker, feeding a Node.js/SQLite backend API and a live React dashboard with historical analytics and hardware control panels.
 
-## Features
+## Architecture
 
-- **Real-time sensor data** (DHT22, every 2 seconds)
-- **Live line chart** (temperature + humidity trends, 20-reading history)
-- **Bidirectional hardware control** (buzzer, LEDs, LCD messaging, thresholds)
-- **Alert system** (pulsing banner, colour-coded warnings)
-- **Offline resilience** (local LCD continues if WiFi drops)
-- **Database persistence** (SQLite with WAL mode for reliability)
-
-## System Demo
-
-https://github.com/ThebeLedwaba/AgriEdge/raw/master/VID_20260519_194625.mp4
-
-*Watch the ESP32 sensor readings stream live to the React dashboard with real-time charts and hardware control in action.*
-
-## Project Structure
-
+```text
++-----------------------------------+
+|         ESP32 + DHT22 Node        |
+|  - DHT22 read every 2s            |
+|  - 10-sample rolling average      |
+|  - 16x2 I2C LCD, LEDs, buzzer     |
+|  - Button toggles average view    |
++-----------------+-----------------+
+                  | MQTT (TCP 1883)
+                  | pub: greenhouse/data
+                  | sub: greenhouse/control
+                  v
++-----------------------------------+
+|       MQTT Broker (Mosquitto)     |
+|  - Native MQTT: port 1883         |
+|  - WebSocket:   port 9001         |
++--------+-----------------+--------+
+         |                 |
+         | WS (9001)       | WS (9001)
+         v                 v
++-----------------+ +--------------------+
+|     Backend     | |     Dashboard      |
+| Node.js/Express | |   React 19 + Vite  |
+|  better-sqlite3 | |  Recharts + mqtt.js|
+|  REST API :3001 | |   Live UI :5173    |
++-----------------+ +--------------------+
 ```
-Microsystems Dash/
-├── Final code c++/
-│   └── sketch_may17a.ino         # ESP32 firmware with DHT22, MQTT, LCD, hardware control
-├── greenhouse-backend/           # Express.js server
-│   ├── server.js                # MQTT listener & REST API
-│   ├── greenhouse.db            # SQLite readings database
+
+## Demo
+
+Watch the system demo video at [./media/demo.mp4](./media/demo.mp4) (or raw on GitHub once pushed: `https://github.com/ThebeLedwaba/AgriEdge/raw/master/media/demo.mp4`).
+
+## Repository Structure
+
+```text
+AgriEdge/
+├── firmware/                  # ESP32 Arduino firmware (DHT22, LCD, MQTT, local alerts)
+│   └── sketch_may17a.ino
+├── backend/                   # Express.js MQTT ingester, SQLite store, REST & analytics API
+│   ├── server.js
 │   └── package.json
-├── greenhouse-dashboard/         # React + Vite frontend
-│   ├── src/
-│   │   ├── components/
-│   │   │   └── GreenhouseDashboard.jsx  # Main dashboard, charts, controls
-│   │   ├── App.jsx
-│   │   ├── main.jsx
-│   │   └── assets/
-│   ├── vite.config.js
-│   ├── eslint.config.js
+├── dashboard/                 # React 19 + Vite real-time monitoring dashboard
+│   ├── src/components/
+│   │   └── GreenhouseDashboard.jsx
 │   └── package.json
-├── README.md
-├── INSTALL.md
-└── ARCHITECTURE.md
+├── docs/                      # Architecture, installation, contributing, report, slides
+│   ├── ARCHITECTURE.md
+│   ├── INSTALL.md
+│   ├── CONTRIBUTING.md
+│   ├── technical-report.pdf
+│   └── project-presentation.pptx
+└── media/                     # Recorded hardware/dashboard demo
+    └── demo.mp4
 ```
+
+Quick links: [./firmware](./firmware) · [./backend](./backend) · [./dashboard](./dashboard) · [./docs](./docs) · [./media](./media)
 
 ## Quick Start
 
-```bash
-# 1. Start MQTT broker
-mosquitto -c mosquitto.conf
+Follow the step-by-step setup instructions in [./docs/INSTALL.md](./docs/INSTALL.md).
 
-# 2. Run backend
-cd greenhouse-backend
-npm install
-node server.js
+> **Note:** `docs/INSTALL.md` and `docs/ARCHITECTURE.md` currently reference the previous directory names (`Final code c++/`, `greenhouse-backend/`, `greenhouse-dashboard/`). Map them to `./firmware`, `./backend`, and `./dashboard`.
 
-# 3. Run dashboard (new terminal)
-cd greenhouse-dashboard
-npm install
-npm run dev
-```
+### Backend API Endpoints (`backend/server.js`)
 
-Open http://localhost:5173 in your browser.
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/history?limit=100&offset=0` | Recent readings (newest first) |
+| `GET` | `/api/history/range?start=...&end=...` | Readings between timestamps |
+| `GET` | `/api/stats` | 24-hour min/max/avg summary |
+| `GET` | `/api/health` | Server uptime and row count |
+| `GET` | `/api/visualization/hourly` | Hourly aggregates (last 24h) |
+| `GET` | `/api/visualization/daily` | Daily summary (last 30d) |
+| `GET` | `/api/visualization/alert-distribution` | Alert vs. normal ratio (last 7d) |
+| `GET` | `/api/visualization/temp-distribution` | Rounded temperature histogram (last 24h) |
+| `GET` | `/api/visualization/threshold-breach` | Readings breaching thresholds (last 24h) |
+| `GET` | `/api/visualization/current` | Latest stored reading |
+| `DELETE` | `/api/history/cleanup?days=30` | Delete readings older than `days` |
 
-## Getting Started
+## Key Design & Verification Notes
 
-### Prerequisites
+- **Sensor averaging (`firmware/sketch_may17a.ino`)**: Samples the DHT22 every 2 seconds (guarding against `NaN` reads), displays live values by default, and computes a rolling average across 10 valid readings (`tempSum` / `humSum`) toggled via the hardware button on `BUTTON_PIN` (`GPIO 18`). Before the first 10 samples complete (`avgReady == false`), the current valid reading is used as the initial average.
+- **State separation (`dashboard/src/components/GreenhouseDashboard.jsx`)**: Separates incoming device telemetry (`liveThrTemp`, `liveThrHum`) from local form input (`draftThrTemp`, `draftThrHum`) so 2-second MQTT updates never overwrite a user typing new threshold values.
+- **Fault isolation**: If WiFi or MQTT is unavailable, the ESP32 falls back to offline operation—continuing DHT22 polling, local threshold alerts on LEDs/buzzer, and 16x2 I2C LCD output. The dashboard handles MQTT disconnects and backend fetch failures independently (`status` badge vs. `dbConnected` indicator). SQLite runs in WAL mode (`PRAGMA journal_mode = WAL`) for resilient local persistence.
 
-- Node.js v14+
-- MQTT Broker (Mosquitto or HiveMQ Cloud)
-- Arduino IDE (for ESP32 firmware upload)
-- ESP32 development board
+## Production Hardening Roadmap
 
-### ESP32 Firmware Setup
+- **Full `mqttCallback` command dispatch**: `firmware/sketch_may17a.ino` now defines a bounded, null-terminated `mqttCallback` that safely logs and parses incoming JSON on `greenhouse/control`, avoiding the previous linker error. Next step: wire up `buzzer`, `buzzer_auto`, `led`, `led_auto`, `threshold_temp`, `threshold_hum`, and `lcd_message` handlers and include `thr_temp`, `thr_hum`, `wifi_rssi`, `uptime`, and `free_heap` in published telemetry.
+- **TLS & authentication**: Replace unencrypted `mqtt://` (`1883`) and `ws://` (`9001`) connections with TLS (`mqtts://` / `wss://`), broker username/password or client certificates, API authentication, and environment-based configuration (removing hardcoded broker IPs from `backend/server.js` and `dashboard/src/components/GreenhouseDashboard.jsx`).
+- **Dynamic thresholds & alignment**: Make firmware thresholds configurable at runtime (persisted in NVS/Preferences) and align the firmware default alert threshold (`17.0°C` currently) with the dashboard default (`32.0°C`).
+- **Backend & dashboard hygiene**: Normalize SQLite timestamp comparisons in `backend/server.js` (`datetime(timestamp)` vs. ISO-8601 strings), fix `AudioContext` reuse in `GreenhouseDashboard.jsx`, and update `.github/workflows/ci.yml` to target `master` and the new directory paths.
 
-1. Open `Final code c++/sketch_may17a.ino` in Arduino IDE
-2. Install required libraries:
-   - PubSubClient (MQTT)
-   - DHT sensor library (Adafruit)
-   - LiquidCrystal_I2C (LCD display)
-   - ArduinoJson (JSON parsing)
+## License
 
-3. Configure ESP32 settings in code:
-   ```cpp
-   const char* WIFI_SSID     = "YOUR_SSID";
-   const char* WIFI_PASSWORD = "YOUR_PASSWORD";
-   const char* MQTT_BROKER   = "YOUR_BROKER_IP";
-   ```
-
-4. Configure pin assignments (if different from defaults):
-   ```cpp
-   #define I2C_SDA     21
-   #define I2C_SCL     22
-   #define DHTPIN      4
-   #define LED_GREEN   5
-   #define LED_RED     2
-   #define BUZZER      23
-   #define BUTTON_PIN  18
-   ```
-
-5. Select Board: ESP32 Dev Module
-6. Upload to ESP32
-7. Monitor serial output to confirm WiFi/MQTT connection
-
-### Backend Setup
-
-1. Configure MQTT broker in `greenhouse-backend/server.js`:
-   ```javascript
-   const BROKER_URL = "ws://YOUR_BROKER_IP:9001";
-   ```
-
-2. Install and run:
-   ```bash
-   cd greenhouse-backend
-   npm install
-   node server.js
-   ```
-
-3. Verify console shows: "Connected to MQTT broker"
-
-### Frontend Setup
-
-1. Configure in `greenhouse-dashboard/src/components/GreenhouseDashboard.jsx`:
-   ```javascript
-   const BROKER_URL = "ws://YOUR_BROKER_IP:9001";
-   const API_URL = "http://localhost:3001";
-   ```
-
-2. Install and run:
-   ```bash
-   cd greenhouse-dashboard
-   npm install
-   npm run dev
-   ```
-
-3. Open http://localhost:5173 to view dashboard
-
-## Tech Stack
-
-| Layer | Technologies |
-|-------|--------------|
-| Firmware | C++ (ESP32, DHT22, MQTT, LCD I2C) |
-| Broker | Mosquitto MQTT (WebSocket port 9001) |
-| Dashboard | React 19, Recharts, MQTT.js, Vite |
-| Backend | Express.js, SQLite, Better-sqlite3 |
-| Deployment | Local network / cloud-ready |
-
-## Hardware Components
-
-- **Microcontroller**: ESP32 (WiFi + dual-core processor)
-- **Temperature/Humidity Sensor**: DHT22 (±0.5C, ±2% RH accuracy)
-- **Display**: 16x2 LCD with I2C interface
-- **Indicators**: Green LED (normal), Red LED (alert)
-- **Audio**: Buzzer for threshold alerts
-- **Button**: Manual control input
-
-## Database Schema
-
-The SQLite database stores greenhouse readings with the following structure:
-
-```sql
-CREATE TABLE readings (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  timestamp TEXT NOT NULL,
-  temperature REAL,
-  humidity REAL,
-  avg_temp REAL,
-  avg_hum REAL,
-  alert INTEGER DEFAULT 0,
-  thr_temp REAL,
-  thr_hum REAL,
-  wifi_rssi INTEGER,
-  uptime INTEGER,
-  free_heap INTEGER
-)
-```
-
-## Key Technical Challenge Solved
-
-**Problem:** Incoming MQTT messages kept overwriting user-typed threshold values, preventing manual input.
-
-**Solution:** Dual-state pattern separating device state from user input:
-- `liveThrTemp` (device state from ESP32)
-- `draftThrTemp` (user input in dashboard)
-
-This pattern ensures smooth UX: user can type thresholds without interruption while device state updates independently.
-
-**Applicable to:** Any IoT dashboard with bidirectional control.
-
-## MQTT Communication
-
-### Topics
-
-- `greenhouse/data` (published by ESP32 every 2 seconds)
-- `greenhouse/control` (subscribed by ESP32 for commands)
-
-### Message Format
-
-```json
-{
-  "temperature": 25.5,
-  "humidity": 60.2,
-  "avg_temp": 24.8,
-  "avg_hum": 59.5,
-  "alert": 0,
-  "thr_temp": 32.0,
-  "thr_hum": 40.0,
-  "wifi_rssi": -45,
-  "uptime": 3600000,
-  "free_heap": 125000
-}
-```
-
-### Control Commands
-
-```json
-{
-  "command": "buzzer",
-  "value": true
-}
-```
-
-Supported commands: `buzzer`, `buzzer_auto`, `led`, `led_auto`, `lcd`, `lcd_clear`, `threshold_temp`, `threshold_hum`
-
-
-
-## API Endpoints
-
-### GET `/api/readings`
-Retrieve stored sensor readings from database.
-
-Query parameters:
-- `limit` - Number of readings to return (default: 100)
-- `offset` - Number of readings to skip (default: 0)
-
-Response:
-```json
-[
-  {
-    "id": 1,
-    "timestamp": "2026-05-19T10:30:00Z",
-    "temperature": 25.5,
-    "humidity": 60.2,
-    "alert": 0
-  }
-]
-```
-
-### GET `/api/analytics`
-Get analytics data for historical analysis.
-
-Response includes hourly averages, alert distribution, temperature ranges.
-
-### POST `/api/threshold`
-Update device thresholds (sent to ESP32 via MQTT).
-
-Body:
-```json
-{
-  "temperature": 32.0,
-  "humidity": 40.0
-}
-```
-
-## Dashboard Features
-
-### Real-Time Metrics Display
-- Current temperature and humidity readings
-- System status (WiFi connection, uptime)
-- Threshold indicators (visual warning if values exceed thresholds)
-
-### Interactive Charts
-- Line chart showing 20-reading history of temperature and humidity trends
-- Real-time updates every 2 seconds from ESP32
-
-### Hardware Control Panel
-- Toggle buzzer on/off
-- Control LED colors (green/red)
-- Send custom messages to LCD display
-- Set temperature and humidity thresholds
-- All controls sync bidirectionally with ESP32
-
-### Alert System
-- Pulsing banner when thresholds are breached
-- Color-coded indicators (green = normal, red = alert)
-- Audio alert via buzzer when configured
-
-## Configuration
-
-### ESP32 Firmware (`code/code.ino`)
-
-```cpp
-// WiFi
-const char* WIFI_SSID     = "Your Wifi ssid";
-const char* WIFI_PASSWORD = "Your Wifi password";
-
-// MQTT
-const char* MQTT_BROKER   = "IP ADDRESS";
-const int   MQTT_PORT     = 1883;
-const char* TOPIC_DATA    = "greenhouse/data";
-const char* TOPIC_CONTROL = "greenhouse/control";
-
-// Pins
-#define I2C_SDA     21
-#define I2C_SCL     22
-#define DHTPIN      4
-#define LED_GREEN   5
-#define LED_RED     2
-#define BUZZER      23
-#define BUTTON_PIN  18
-
-// Thresholds
-float thresholdTemp = 32.0;  // degrees Celsius
-float thresholdHum  = 40.0;  // percent humidity
-```
-
-### Backend (`greenhouse-backend/server.js`)
-
-```javascript
-const BROKER_URL = "ws://";
-const TOPIC_DATA = "greenhouse/data";
-const PORT = 3001;
-```
-
-### Frontend (`greenhouse-dashboard/src/components/GreenhouseDashboard.jsx`)
-
-```javascript
-const BROKER_URL = "ws://";
-const API_URL = "http://localhost:3001";
-const MAX_HISTORY = 20;  // readings to keep in chart
-```
-
-## Available Scripts
-
-### Frontend
-```bash
-npm run dev      # Start Vite dev server (http://localhost:5173)
-npm run build    # Build for production
-npm run lint     # Run ESLint
-npm run preview  # Preview production build
-```
-
-### Backend
-```bash
-node server.js   # Start Express server with MQTT listener
-```
-
-### MQTT Broker
-```bash
-mosquitto -c mosquitto.conf  # Start Mosquitto broker
-```
-
-## Troubleshooting
-
-### ESP32 WiFi/MQTT Issues
-- Check SSID and password match your network
-- Verify MQTT broker IP is correct and accessible
-- Check Serial Monitor (Tools > Serial Monitor, baud 115200) for connection status
-- Restart ESP32 if connection drops
-
-### Dashboard Shows "Connecting..."
-- Verify MQTT broker is running: `mosquitto -v`
-- Check firewall allows WebSocket on port 9001
-- Open browser DevTools (F12) Console tab for connection errors
-- Verify BROKER_URL in GreenhouseDashboard.jsx matches running broker
-
-### No Data Appearing
-- Confirm ESP32 is publishing to MQTT: use MQTT client to monitor `greenhouse/data`
-- Check backend logs show "Connected to MQTT broker"
-- Verify database permissions in greenhouse-backend/ directory
-
-### Hardware Controls Not Working
-- Check Serial Monitor for command reception on ESP32
-- Verify pin definitions match your wiring
-- Test buzzer/LEDs with simple blink sketch first
-- Check LCD i2c address (default 0x27, may vary)
-
-### LCD Not Displaying
-- I2C Address may differ: scan with I2C Scanner sketch
-- Update address in code: `LiquidCrystal_I2C lcd(0x27, 16, 2);`
-- Check SDA/SCL pin definitions match your board
-
-### Port Already in Use
-```bash
-# Kill process on port 3001
-lsof -i :3001
-kill -9 <PID>
-
-# Or change PORT in server.js
-```
-
-##  Build & Deploy
-
-### Production Build
-```bash
-cd greenhouse-dashboard
-npm run build
-# Static files in dist/ directory
-```
-
-### Docker Setup (Optional)
-Create a Dockerfile for containerized deployment:
-```dockerfile
-FROM node:18
-WORKDIR /app
-COPY greenhouse-backend .
-RUN npm install
-EXPOSE 3001
-CMD ["node", "server.js"]
-```
-
-## 📄 License
-
-ISC
-
-## Contributing
-
-Contributions are welcome! Please:
-1. Fork the repository
-2. Create a feature branch
-3. Commit your changes
-4. Push to the branch
-5. Open a pull request
-
-## Support
-
-For issues or questions, please open an issue on GitHub or contact the maintainers.
-
----
-
-**Last Updated**: May 2026  
-**Version**: 1.0.0
+[ISC](./LICENSE)
