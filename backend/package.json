@@ -1,18 +1,19 @@
 {
-  "name": "greenhouse-backend",
-  "version": "1.0.0",
-  "main": "index.js",
+  "name": "agriedge-backend",
+  "version": "2.0.0",
+  "description": "AgriEdge intelligent closed-loop irrigation backend (Express, MQTT, SQLite WAL, Pino)",
+  "main": "server.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node server.js",
+    "test": "node --test tests/api.test.js",
+    "lint": "node -c server.js && node -c db.js && node -c logger.js"
   },
-  "keywords": [],
-  "author": "",
   "license": "ISC",
-  "description": "",
   "dependencies": {
     "better-sqlite3": "^12.10.0",
     "cors": "^2.8.6",
     "express": "^5.2.1",
-    "mqtt": "^5.15.1"
+    "mqtt": "^5.15.1",
+    "pino": "^9.6.0"
   }
 }

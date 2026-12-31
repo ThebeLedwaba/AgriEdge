@@ -1,0 +1,61 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: agriedge-mosquitto
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+
+  backend:
+    build:
+      context: ./backend
+    container_name: agriedge-backend
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      BROKER_URL: "${BROKER_URL:-mqtt://mosquitto:1883}"
+      DB_PATH: "/app/data/agriedge.db"
+      DEVICE_ID: "${DEVICE_ID:-agriedge-01}"
+      DEVICE_TIMEOUT_MS: "${DEVICE_TIMEOUT_MS:-10000}"
+      SENSOR_STALE_MS: "${SENSOR_STALE_MS:-10000}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    volumes:
+      - backend_data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  dashboard:
+    build:
+      context: ./dashboard
+      args:
+        VITE_API_URL: "${VITE_API_URL:-http://localhost:3001}"
+        VITE_BROKER_URL: "${VITE_BROKER_URL:-ws://localhost:9001}"
+    container_name: agriedge-dashboard
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "5173:80"
+
+volumes:
+  mosquitto_data:
+  backend_data:

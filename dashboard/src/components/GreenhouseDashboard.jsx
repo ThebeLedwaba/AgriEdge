@@ -1,947 +1,820 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import mqtt from "mqtt";
 import {
   ResponsiveContainer,
   LineChart,
   Line,
-  BarChart,
-  Bar,
-  PieChart,
-  Pie,
-  Cell,
   XAxis,
   YAxis,
   Tooltip,
   CartesianGrid,
-  Legend,
+  ReferenceLine,
 } from "recharts";
 
 // --------------------------------------------------------------------------
-// Configuration
+// Configuration (override via Vite environment variables)
 // --------------------------------------------------------------------------
-const BROKER_URL = "ws://192.168.0.177:9001";
+const BROKER_URL = import.meta.env.VITE_BROKER_URL || "ws://localhost:9001";
 const TOPIC_DATA = "greenhouse/data";
-const TOPIC_CONTROL = "greenhouse/control";
-const API_URL = "http://localhost:3001";
-const MAX_HISTORY = 20;
+const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3001";
+const MAX_HISTORY = 30;
+const STATUS_POLL_MS = 2000;
+const WATERING_POLL_MS = 5000;
 
-// --------------------------------------------------------------------------
-// Component
-// --------------------------------------------------------------------------
+const STATE_STYLES = {
+  IDLE: { bg: "#172554", color: "#93c5fd", border: "#2563eb" },
+  WATERING: { bg: "#14532d", color: "#4ade80", border: "#16a34a" },
+  COOLDOWN: { bg: "#451a03", color: "#fbbf24", border: "#d97706" },
+  FAULT_LOCKOUT: { bg: "#4c1d95", color: "#c4b5fd", border: "#7c3aed" },
+  EMERGENCY_STOP: { bg: "#450a0a", color: "#fca5a5", border: "#dc2626" },
+};
+
+const STOP_REASON_LABELS = {
+  threshold_met: "Threshold Met",
+  max_duration: "Max Duration",
+  estop: "E-Stop",
+  sensor_fault: "Sensor Fault",
+  pump_fault: "Pump / Dry-Run",
+  manual_stop: "Manual Stop",
+  offline_watchdog: "Offline Watchdog",
+};
+
+function formatTime(iso) {
+  if (!iso) return "--";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "--";
+  return d.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function formatDateTime(iso) {
+  if (!iso) return "Active";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "--";
+  return d.toLocaleString([], {
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 export default function GreenhouseDashboard() {
-  const [data, setData] = useState(null);
+  const [live, setLive] = useState(null);
+  const [backendStatus, setBackendStatus] = useState(null);
   const [history, setHistory] = useState([]);
-  const [status, setStatus] = useState("Connecting...");
-  const [lastSeen, setLastSeen] = useState(null);
-  const [dbConnected, setDbConnected] = useState(false);
+  const [wateringEvents, setWateringEvents] = useState([]);
 
-  // Analytics state
-  const [hourlyData, setHourlyData] = useState([]);
-  const [alertDistribution, setAlertDistribution] = useState(null);
-  const [tempDistribution, setTempDistribution] = useState([]);
-  const [breachData, setBreachData] = useState([]);
-  const [showAnalytics, setShowAnalytics] = useState(false);
+  const [mqttStatus, setMqttStatus] = useState("Connecting...");
+  const [apiConnected, setApiConnected] = useState(false);
+  const [apiError, setApiError] = useState(null);
+  const [actionMsg, setActionMsg] = useState(null);
+  const [busyAction, setBusyAction] = useState(null);
 
-  // Live hardware states (from MQTT)
-  const [liveThrTemp, setLiveThrTemp] = useState(30.0);
-  const [liveThrHum, setLiveThrHum] = useState(40.0);
-
-  // Local draft states for inputs
-  const [draftThrTemp, setDraftThrTemp] = useState("30");
-  const [draftThrHum, setDraftThrHum] = useState("40");
-
-  const [lcdMsg, setLcdMsg] = useState("");
-  const [buzzerOn, setBuzzerOn] = useState(false);
-  const [ledRed, setLedRed] = useState(false);
-  const [ledGreen, setLedGreen] = useState(true);
+  const [lastSeenMs, setLastSeenMs] = useState(null);
   const [secondsAgo, setSecondsAgo] = useState(null);
+  const [cooldownCountdown, setCooldownCountdown] = useState(0);
 
-  const clientRef = useRef(null);
-  const beepIntervalRef = useRef(null);
-  const audioCtxRef = useRef(null);
+  // Dual-state pattern: drafts are never overwritten by 2s telemetry ticks
+  const [draftLow, setDraftLow] = useState("35");
+  const [draftHigh, setDraftHigh] = useState("55");
+  const [draftMaxDur, setDraftMaxDur] = useState("60");
+  const [draftCooldown, setDraftCooldown] = useState("120");
+  const draftsSeededRef = useRef(false);
 
-  // --------------------------------------------------------------------------
-  // Load historical data from backend on mount
-  // --------------------------------------------------------------------------
-  useEffect(() => {
-    fetch(`${API_URL}/api/history?limit=100`)
-      .then((res) => res.json())
-      .then((rows) => {
-        if (Array.isArray(rows) && rows.length > 0) {
-          const formatted = rows.reverse().map((row) => ({
-            ...row,
-            temperature: row.temperature,
-            humidity: row.humidity,
-            avg_temp: row.avg_temp,
-            avg_hum: row.avg_hum,
-            alert: row.alert === 1,
-            thr_temp: row.thr_temp,
-            thr_hum: row.thr_hum,
-            wifi_rssi: row.wifi_rssi,
-            uptime: row.uptime,
-            free_heap: row.free_heap,
-            time: new Date(row.timestamp).toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            }),
-          }));
-          setHistory(formatted.slice(-MAX_HISTORY));
-        }
-        setDbConnected(true);
-      })
-      .catch((err) => {
-        console.error("Failed to load history from backend:", err);
-        setDbConnected(false);
-      });
+  const mqttRef = useRef(null);
+
+  // Derived canonical status (prefers live MQTT for immediacy, backend for watchdog truth)
+  const systemState = backendStatus?.online === false
+    ? backendStatus?.state || live?.state || "IDLE"
+    : live?.state || backendStatus?.state || "IDLE";
+
+  const mode = live?.mode || backendStatus?.mode || "auto";
+  const deviceOnline = backendStatus
+    ? Boolean(backendStatus.online)
+    : secondsAgo !== null && secondsAgo <= 10;
+
+  const relayOn = deviceOnline
+    ? Boolean(live?.relay_state ?? backendStatus?.relay_state)
+    : false;
+
+  const estopLatched = Boolean(
+    live?.estop_latched || backendStatus?.estop_latched || systemState === "EMERGENCY_STOP"
+  );
+  const faultLockout = systemState === "FAULT_LOCKOUT";
+  const inCooldown = systemState === "COOLDOWN" || cooldownCountdown > 0;
+
+  const moisture = live?.moisture ?? backendStatus?.moisture ?? null;
+  const waterLevel = live?.water_level ?? backendStatus?.water_level ?? null;
+  const temperature = live?.temperature ?? backendStatus?.temperature ?? null;
+  const humidity = live?.humidity ?? backendStatus?.humidity ?? null;
+
+  const thrLow = live?.threshold_low ?? backendStatus?.threshold_low ?? 35;
+  const thrHigh = live?.threshold_high ?? backendStatus?.threshold_high ?? 55;
+  const maxDuration = live?.max_duration ?? backendStatus?.max_duration ?? 60;
+  const cooldownDuration = live?.cooldown_duration ?? backendStatus?.cooldown_duration ?? 120;
+
+  const sensorStale = Boolean(
+    backendStatus?.sensor_stale ||
+      live?.sensor_valid === false ||
+      (secondsAgo !== null && secondsAgo > 10)
+  );
+
+  // Seed draft form fields once from the first available device/backend config
+  const seedDraftsIfNeeded = useCallback((cfg) => {
+    if (draftsSeededRef.current || !cfg) return;
+    if (cfg.threshold_low !== undefined) setDraftLow(String(cfg.threshold_low));
+    if (cfg.threshold_high !== undefined) setDraftHigh(String(cfg.threshold_high));
+    if (cfg.max_duration !== undefined) setDraftMaxDur(String(cfg.max_duration));
+    if (cfg.cooldown_duration !== undefined) setDraftCooldown(String(cfg.cooldown_duration));
+    draftsSeededRef.current = true;
   }, []);
 
   // --------------------------------------------------------------------------
-  // Load analytics data
+  // REST helpers (never throw uncaught errors)
   // --------------------------------------------------------------------------
-  const loadAnalytics = () => {
-    fetch(`${API_URL}/api/visualization/hourly`)
-      .then((res) => res.json())
-      .then((data) => setHourlyData(data))
-      .catch((err) => console.error("Failed to load hourly data:", err));
-
-    fetch(`${API_URL}/api/visualization/alert-distribution`)
-      .then((res) => res.json())
-      .then((data) => setAlertDistribution(data))
-      .catch((err) => console.error("Failed to load alert distribution:", err));
-
-    fetch(`${API_URL}/api/visualization/temp-distribution`)
-      .then((res) => res.json())
-      .then((data) => setTempDistribution(data))
-      .catch((err) => console.error("Failed to load temp distribution:", err));
-
-    fetch(`${API_URL}/api/visualization/threshold-breach`)
-      .then((res) => res.json())
-      .then((data) => setBreachData(data))
-      .catch((err) => console.error("Failed to load breach data:", err));
-  };
-
-  const toggleAnalytics = () => {
-    if (!showAnalytics) {
-      loadAnalytics();
-    }
-    setShowAnalytics(!showAnalytics);
-  };
-
-  // --------------------------------------------------------------------------
-  // Helper to play a short beep (reuses a single AudioContext)
-  // --------------------------------------------------------------------------
-  const playBeep = () => {
+  const fetchStatus = useCallback(async () => {
     try {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
-
-      if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
-        audioCtxRef.current = new AudioCtx();
+      const res = await fetch(`${API_URL}/api/status`);
+      if (!res.ok) throw new Error(`Status HTTP ${res.status}`);
+      const json = await res.json();
+      setBackendStatus(json);
+      setApiConnected(true);
+      setApiError(null);
+      if (json.cooldown_remaining !== undefined) {
+        setCooldownCountdown(json.cooldown_remaining);
       }
-      const ctx = audioCtxRef.current;
-      if (ctx.state === "suspended") {
-        ctx.resume().catch(() => {});
+      if (json.last_seen) {
+        const parsed = Date.parse(json.last_seen);
+        if (!Number.isNaN(parsed)) setLastSeenMs(parsed);
       }
+      seedDraftsIfNeeded(json);
+    } catch (err) {
+      setApiConnected(false);
+      setApiError(err?.message || "Backend unreachable");
+    }
+  }, [seedDraftsIfNeeded]);
 
-      const osc = ctx.createOscillator();
-      osc.type = "square";
-      osc.frequency.setValueAtTime(800, ctx.currentTime);
-      osc.connect(ctx.destination);
-      osc.onended = () => {
-        osc.disconnect();
-      };
-      osc.start();
-      osc.stop(ctx.currentTime + 0.15);
+  const fetchHistory = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/history?limit=${MAX_HISTORY}`);
+      if (!res.ok) throw new Error(`History HTTP ${res.status}`);
+      const rows = await res.json();
+      if (Array.isArray(rows)) {
+        const formatted = [...rows].reverse().map((r) => ({
+          ...r,
+          time: formatTime(r.timestamp),
+        }));
+        setHistory(formatted.slice(-MAX_HISTORY));
+      }
     } catch {
-      // Audio not supported or blocked
+      // Handled gracefully by apiConnected indicator
     }
-  };
-
-  // Close AudioContext on unmount
-  useEffect(() => {
-    return () => {
-      if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
-        audioCtxRef.current.close().catch(() => {});
-      }
-      audioCtxRef.current = null;
-    };
   }, []);
 
-  // Track elapsed seconds since last MQTT reading outside render
-  useEffect(() => {
-    if (!lastSeen) return;
-
-    const interval = setInterval(() => {
-      setSecondsAgo(Math.max(0, Math.round((Date.now() - lastSeen.getTime()) / 1000)));
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }, [lastSeen]);
-
-  // --------------------------------------------------------------------------
-  // MQTT connection & message handling
-  // --------------------------------------------------------------------------
-  useEffect(() => {
-    const client = mqtt.connect(BROKER_URL);
-    clientRef.current = client;
-
-    client.on("connect", () => {
-      setStatus("Connected");
-      client.subscribe(TOPIC_DATA);
-    });
-
-    client.on("message", (topic, message) => {
-      if (topic !== TOPIC_DATA) return;
-      try {
-        const parsed = JSON.parse(message.toString());
-        setData(parsed);
-        setLastSeen(new Date());
-        setSecondsAgo(0);
-
-        if (parsed.thr_temp !== undefined) setLiveThrTemp(parsed.thr_temp);
-        if (parsed.thr_hum !== undefined) setLiveThrHum(parsed.thr_hum);
-
-        setHistory((prev) =>
-          [
-            ...prev,
-            {
-              ...parsed,
-              time: new Date().toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-              }),
-            },
-          ].slice(-MAX_HISTORY)
-        );
-      } catch (e) {
-        console.error("Bad payload:", e);
+  const fetchWateringHistory = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/history/watering?limit=25`);
+      if (!res.ok) throw new Error(`Watering history HTTP ${res.status}`);
+      const rows = await res.json();
+      if (Array.isArray(rows)) {
+        setWateringEvents(rows);
       }
-    });
-
-    client.on("error", () => setStatus("Connection error"));
-    client.on("close", () => setStatus("Disconnected"));
-
-    return () => client.end();
+    } catch {
+      // Handled gracefully without crashing UI
+    }
   }, []);
 
-  // --------------------------------------------------------------------------
-  // Repeating alarm while alert is active
-  // --------------------------------------------------------------------------
-  useEffect(() => {
-    if (data?.alert) {
-      beepIntervalRef.current = setInterval(() => {
-        playBeep();
-      }, 800);
-    } else {
-      if (beepIntervalRef.current) {
-        clearInterval(beepIntervalRef.current);
-        beepIntervalRef.current = null;
-      }
-    }
-
-    return () => {
-      if (beepIntervalRef.current) {
-        clearInterval(beepIntervalRef.current);
-        beepIntervalRef.current = null;
-      }
-    };
-  }, [data?.alert]);
-
-  // --------------------------------------------------------------------------
-  // Publish helper
-  // --------------------------------------------------------------------------
-  const publish = (payload) => {
-    if (clientRef.current?.connected) {
-      clientRef.current.publish(TOPIC_CONTROL, JSON.stringify(payload));
-    }
-  };
-
-  // --------------------------------------------------------------------------
-  // Control handlers
-  // --------------------------------------------------------------------------
-  const handleBuzzerToggle = () => {
-    const next = !buzzerOn;
-    setBuzzerOn(next);
-    publish({ command: "buzzer", value: next });
-  };
-
-  const handleLedOverride = () =>
-    publish({ command: "led", red: ledRed, green: ledGreen });
-  const handleLedAuto = () => publish({ command: "led_auto" });
-  const handleBuzzerAuto = () => {
-    setBuzzerOn(false);
-    publish({ command: "buzzer_auto" });
-  };
-
-  const handleThrTemp = () =>
-    publish({ command: "threshold_temp", value: parseFloat(draftThrTemp) });
-  const handleThrHum = () =>
-    publish({ command: "threshold_hum", value: parseFloat(draftThrHum) });
-
-  const applyPreset = (temp, hum) => {
-    setDraftThrTemp(temp.toString());
-    setDraftThrHum(hum.toString());
-    publish({ command: "threshold_temp", value: parseFloat(temp) });
-    publish({ command: "threshold_hum", value: parseFloat(hum) });
-  };
-
-  const handleLcdSend = () => {
-    if (lcdMsg.trim()) {
-      publish({
-        command: "lcd_message",
-        value: lcdMsg.trim().substring(0, 16),
+  const sendControlRequest = async (path, body, label) => {
+    setBusyAction(label);
+    setActionMsg(null);
+    try {
+      const res = await fetch(`${API_URL}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       });
-      setLcdMsg("");
+      let json = null;
+      try {
+        json = await res.json();
+      } catch {
+        json = null;
+      }
+      if (!res.ok) {
+        setActionMsg({
+          type: "error",
+          text: json?.error || `Request failed (${res.status})`,
+        });
+        return;
+      }
+      setActionMsg({ type: "ok", text: `${label} command sent.` });
+      fetchStatus();
+      fetchWateringHistory();
+    } catch (err) {
+      setActionMsg({
+        type: "error",
+        text: err?.message || "Network error contacting backend",
+      });
+    } finally {
+      setBusyAction(null);
     }
   };
 
-  const alert = data?.alert;
+  // --------------------------------------------------------------------------
+  // Initial load & periodic polling
+  // --------------------------------------------------------------------------
+  useEffect(() => {
+    const initTimer = setTimeout(() => {
+      fetchStatus();
+      fetchHistory();
+      fetchWateringHistory();
+    }, 0);
 
-  // Pie chart colors
-  const PIE_COLORS = ["#22c55e", "#ef4444"];
+    const statusTimer = setInterval(fetchStatus, STATUS_POLL_MS);
+    const wateringTimer = setInterval(fetchWateringHistory, WATERING_POLL_MS);
+    return () => {
+      clearTimeout(initTimer);
+      clearInterval(statusTimer);
+      clearInterval(wateringTimer);
+    };
+  }, [fetchStatus, fetchHistory, fetchWateringHistory]);
 
   // --------------------------------------------------------------------------
-  // Render
+  // Live 1-second timers (outside render for React Compiler / ESLint purity)
   // --------------------------------------------------------------------------
-  return (
-    <>
-      <style>{`
-        @keyframes pulse {
-          0%, 100% { opacity: 1; }
-          50% { opacity: 0.5; }
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (lastSeenMs !== null) {
+        setSecondsAgo(Math.max(0, Math.round((Date.now() - lastSeenMs) / 1000)));
+      }
+      setCooldownCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [lastSeenMs]);
+
+  // --------------------------------------------------------------------------
+  // MQTT WebSocket subscription (resilient to disconnects)
+  // --------------------------------------------------------------------------
+  useEffect(() => {
+    let client;
+    let fallbackTimer;
+    try {
+      client = mqtt.connect(BROKER_URL, {
+        reconnectPeriod: 3000,
+        connectTimeout: 5000,
+      });
+      mqttRef.current = client;
+
+      client.on("connect", () => {
+        setMqttStatus("Connected");
+        client.subscribe(TOPIC_DATA);
+      });
+
+      client.on("message", (topic, message) => {
+        if (topic !== TOPIC_DATA) return;
+        try {
+          const parsed = JSON.parse(message.toString());
+          const nowMs = Date.now();
+          setLive(parsed);
+          setLastSeenMs(nowMs);
+          setSecondsAgo(0);
+          if (parsed.cooldown_remaining !== undefined) {
+            setCooldownCountdown(Math.max(0, Math.round(parsed.cooldown_remaining)));
+          }
+          seedDraftsIfNeeded(parsed);
+
+          setHistory((prev) =>
+            [
+              ...prev,
+              {
+                ...parsed,
+                timestamp: new Date(nowMs).toISOString(),
+                time: formatTime(new Date(nowMs).toISOString()),
+              },
+            ].slice(-MAX_HISTORY)
+          );
+        } catch {
+          // Ignore malformed telemetry frames without crashing
         }
-      `}</style>
+      });
 
-      <div
+      client.on("error", () => setMqttStatus("Error"));
+      client.on("offline", () => setMqttStatus("Offline"));
+      client.on("close", () => setMqttStatus("Disconnected"));
+    } catch {
+      fallbackTimer = setTimeout(() => setMqttStatus("Unavailable"), 0);
+    }
+
+    return () => {
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (client) client.end(true);
+    };
+  }, [seedDraftsIfNeeded]);
+
+  // --------------------------------------------------------------------------
+  // Manual control availability & explanation
+  // --------------------------------------------------------------------------
+  const startDisabledReason = !deviceOnline
+    ? "Device offline"
+    : estopLatched
+      ? "Emergency Stop latched"
+      : faultLockout
+        ? "Fault Lockout active"
+        : inCooldown
+          ? `Cooldown active (${cooldownCountdown}s left)`
+          : mode !== "manual"
+            ? "Switch to Manual mode first"
+            : waterLevel !== null && waterLevel < 10
+              ? "Water tank level too low"
+              : relayOn
+                ? "Pump already running"
+                : null;
+
+  const stopDisabledReason = !deviceOnline ? "Device offline" : null;
+
+  const handleSaveConfig = () => {
+    const low = Number(draftLow);
+    const high = Number(draftHigh);
+    const maxDur = Number(draftMaxDur);
+    const cool = Number(draftCooldown);
+
+    if (!Number.isFinite(low) || !Number.isFinite(high) || low < 0 || high > 100 || low >= high) {
+      setActionMsg({
+        type: "error",
+        text: "Thresholds must satisfy 0 <= low < high <= 100.",
+      });
+      return;
+    }
+    if (!Number.isInteger(maxDur) || maxDur < 1 || maxDur > 600) {
+      setActionMsg({
+        type: "error",
+        text: "Max watering duration must be an integer between 1 and 600 seconds.",
+      });
+      return;
+    }
+    if (!Number.isInteger(cool) || cool < 0 || cool > 3600) {
+      setActionMsg({
+        type: "error",
+        text: "Cooldown must be an integer between 0 and 3600 seconds.",
+      });
+      return;
+    }
+
+    sendControlRequest(
+      "/api/config",
+      {
+        threshold_low: low,
+        threshold_high: high,
+        max_duration: maxDur,
+        cooldown_duration: cool,
+      },
+      "Save config"
+    );
+  };
+
+  const stateStyle = STATE_STYLES[systemState] || STATE_STYLES.FAULT_LOCKOUT;
+
+  return (
+    <div
+      style={{
+        minHeight: "100vh",
+        background: "#0b0e14",
+        color: "#e2e8f0",
+        padding: "1.5rem 2rem 2.5rem",
+        maxWidth: "1400px",
+        margin: "0 auto",
+      }}
+    >
+      {/* Header */}
+      <header
         style={{
-          minHeight: "100vh",
-          background: "#0f1117",
-          color: "#e2e8f0",
-          fontFamily: "sans-serif",
-          padding: "2rem",
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: "1rem",
+          marginBottom: "1.5rem",
         }}
       >
-        {/* Header */}
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: "2rem",
-          }}
-        >
-          <div>
-            <h1 style={{ margin: 0, fontSize: "1.6rem", color: "#f8fafc" }}>
-              Greenhouse Monitor
-            </h1>
-            <p style={{ margin: "4px 0 0", fontSize: "0.85rem", color: "#64748b" }}>
-              Smart Hydroponics — ESP32 Live Feed
-            </p>
+        <div>
+          <h1 style={{ margin: 0, fontSize: "1.65rem", color: "#f8fafc", letterSpacing: "-0.02em" }}>
+            AgriEdge
+          </h1>
+          <p style={{ margin: "4px 0 0", fontSize: "0.875rem", color: "#94a3b8" }}>
+            Intelligent Closed-Loop Irrigation Control Console
+          </p>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+          <Badge
+            label={deviceOnline ? "DEVICE ONLINE" : "DEVICE OFFLINE"}
+            bg={deviceOnline ? "#14532d" : "#450a0a"}
+            color={deviceOnline ? "#4ade80" : "#fca5a5"}
+            border={deviceOnline ? "#16a34a" : "#dc2626"}
+          />
+          <Badge
+            label={systemState}
+            bg={stateStyle.bg}
+            color={stateStyle.color}
+            border={stateStyle.border}
+          />
+          <Badge
+            label={`MQTT: ${mqttStatus}`}
+            bg={mqttStatus === "Connected" ? "#0f2a3d" : "#27272a"}
+            color={mqttStatus === "Connected" ? "#38bdf8" : "#a1a1aa"}
+            border={mqttStatus === "Connected" ? "#0284c7" : "#52525b"}
+          />
+          <Badge
+            label={apiConnected ? "API: OK" : "API: DOWN"}
+            bg={apiConnected ? "#14532d" : "#450a0a"}
+            color={apiConnected ? "#86efac" : "#fca5a5"}
+            border={apiConnected ? "#15803d" : "#b91c1c"}
+          />
+        </div>
+      </header>
+
+      {/* Alert Banners */}
+      {estopLatched && (
+        <Banner
+          bg="#450a0a"
+          border="#dc2626"
+          color="#fecaca"
+          pulse
+          text="EMERGENCY STOP LATCHED — Pump relay forced OFF. Verify physical safety and press Reset."
+        />
+      )}
+      {faultLockout && !estopLatched && (
+        <Banner
+          bg="#2e1065"
+          border="#7c3aed"
+          color="#ddd6fe"
+          pulse
+          text="FAULT LOCKOUT — Pump disabled due to sensor timeout or dry-run interlock. Inspect hardware and press Reset."
+        />
+      )}
+      {sensorStale && deviceOnline && (
+        <Banner
+          bg="#451a03"
+          border="#d97706"
+          color="#fde68a"
+          text="SENSOR STALE WARNING — No valid soil moisture reading received recently (>10s)."
+        />
+      )}
+      {apiError && (
+        <Banner
+          bg="#1e293b"
+          border="#64748b"
+          color="#cbd5e1"
+          text={`Backend API notice: ${apiError}. Live MQTT telemetry remains visible when connected.`}
+        />
+      )}
+      {actionMsg && (
+        <Banner
+          bg={actionMsg.type === "error" ? "#3f1414" : "#0f2f1e"}
+          border={actionMsg.type === "error" ? "#ef4444" : "#22c55e"}
+          color={actionMsg.type === "error" ? "#fca5a5" : "#86efac"}
+          text={actionMsg.text}
+        />
+      )}
+
+      {/* Primary KPI Grid */}
+      <section
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(195px, 1fr))",
+          gap: "1rem",
+          marginBottom: "1.5rem",
+        }}
+      >
+        <KpiCard
+          label="Soil Moisture"
+          value={moisture !== null ? `${Number(moisture).toFixed(1)}%` : "--"}
+          sub={`Target: ${thrLow}% – ${thrHigh}%`}
+          accent={
+            moisture === null
+              ? "#64748b"
+              : moisture < thrLow
+                ? "#f59e0b"
+                : moisture >= thrHigh
+                  ? "#22c55e"
+                  : "#38bdf8"
+          }
+        />
+        <KpiCard
+          label="Pump / Relay"
+          value={relayOn ? "ON" : "OFF"}
+          sub={relayOn ? `Active (${live?.trigger_type || "auto"})` : "Safe / de-energized"}
+          accent={relayOn ? "#4ade80" : "#94a3b8"}
+        />
+        <KpiCard
+          label="Mode"
+          value={mode.toUpperCase()}
+          sub={mode === "auto" ? "Closed-loop active" : "Operator override"}
+          accent={mode === "auto" ? "#38bdf8" : "#c084fc"}
+        />
+        <KpiCard
+          label="Cooldown Timer"
+          value={inCooldown ? `${cooldownCountdown}s` : "Ready"}
+          sub={`Configured: ${cooldownDuration}s`}
+          accent={inCooldown ? "#fbbf24" : "#4ade80"}
+        />
+        <KpiCard
+          label="Water Tank"
+          value={waterLevel !== null ? `${Number(waterLevel).toFixed(0)}%` : "--"}
+          sub={waterLevel !== null && waterLevel < 10 ? "LOW — dry-run block" : "Min interlock: 10%"}
+          accent={waterLevel !== null && waterLevel < 10 ? "#ef4444" : "#60a5fa"}
+        />
+        <KpiCard
+          label="Ambient (DHT22)"
+          value={temperature !== null ? `${Number(temperature).toFixed(1)}°C` : "--"}
+          sub={humidity !== null ? `Humidity: ${Number(humidity).toFixed(0)}%` : "Optional sensor"}
+          accent="#a78bfa"
+        />
+      </section>
+
+      {/* Live Moisture Chart */}
+      <section style={panelStyle}>
+        <div style={panelHeaderStyle}>
+          <h2 style={panelTitleStyle}>Live Soil Moisture</h2>
+          <span style={{ fontSize: "0.78rem", color: "#64748b" }}>
+            Last {history.length} readings · Low {thrLow}% · High {thrHigh}%
+          </span>
+        </div>
+        <div style={{ width: "100%", height: 240 }}>
+          {history.length === 0 ? (
+            <div style={emptyChartStyle}>Waiting for soil moisture telemetry...</div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={history} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
+                <XAxis dataKey="time" stroke="#64748b" fontSize={11} />
+                <YAxis domain={[0, 100]} stroke="#64748b" fontSize={11} unit="%" />
+                <Tooltip
+                  contentStyle={{
+                    background: "#111827",
+                    border: "1px solid #334155",
+                    borderRadius: "8px",
+                    fontSize: "0.8rem",
+                  }}
+                />
+                <ReferenceLine y={thrLow} stroke="#f59e0b" strokeDasharray="5 5" label={{ value: "Low", fill: "#f59e0b", fontSize: 11 }} />
+                <ReferenceLine y={thrHigh} stroke="#22c55e" strokeDasharray="5 5" label={{ value: "High", fill: "#22c55e", fontSize: 11 }} />
+                <Line
+                  type="monotone"
+                  dataKey="moisture"
+                  stroke="#38bdf8"
+                  strokeWidth={2.5}
+                  dot={false}
+                  isAnimationActive={false}
+                  connectNulls={false}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </section>
+
+      {/* Control Console & Configuration */}
+      <section
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+          gap: "1rem",
+          marginBottom: "1.5rem",
+        }}
+      >
+        {/* Mode & Manual Pump Control */}
+        <div style={panelStyle}>
+          <h2 style={{ ...panelTitleStyle, marginBottom: "1rem" }}>Pump & Mode Controls</h2>
+
+          <div style={{ marginBottom: "1.25rem" }}>
+            <div style={subLabelStyle}>Operating Mode</div>
+            <div style={{ display: "flex", gap: "0.5rem" }}>
+              <button
+                type="button"
+                disabled={!deviceOnline || estopLatched || busyAction !== null}
+                onClick={() => sendControlRequest("/api/control/mode", { mode: "auto" }, "Auto mode")}
+                style={toggleBtnStyle(mode === "auto", "#0284c7")}
+              >
+                AUTO
+              </button>
+              <button
+                type="button"
+                disabled={!deviceOnline || estopLatched || busyAction !== null}
+                onClick={() => sendControlRequest("/api/control/mode", { mode: "manual" }, "Manual mode")}
+                style={toggleBtnStyle(mode === "manual", "#7c3aed")}
+              >
+                MANUAL
+              </button>
+            </div>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
-            {lastSeen && secondsAgo !== null && (
-              <span style={{ fontSize: "0.75rem", color: "#64748b" }}>
-                Updated {secondsAgo}s ago
-              </span>
+
+          <div style={{ marginBottom: "1.25rem" }}>
+            <div style={subLabelStyle}>Manual Pump Override</div>
+            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                disabled={Boolean(startDisabledReason) || busyAction !== null}
+                onClick={() => sendControlRequest("/api/control/pump", { action: "start" }, "Start pump")}
+                style={actionBtnStyle("#16a34a")}
+              >
+                Start Pump
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(stopDisabledReason) || busyAction !== null}
+                onClick={() => sendControlRequest("/api/control/pump", { action: "stop" }, "Stop pump")}
+                style={actionBtnStyle("#475569")}
+              >
+                Stop Pump
+              </button>
+            </div>
+            {startDisabledReason && (
+              <p style={{ margin: "8px 0 0", fontSize: "0.78rem", color: "#fbbf24" }}>
+                Start blocked: {startDisabledReason}
+              </p>
             )}
-            {dbConnected && (
-              <span style={{ fontSize: "0.75rem", color: "#22c55e" }}>
-                DB
-              </span>
-            )}
-            <div
-              style={{
-                padding: "6px 14px",
-                borderRadius: "20px",
-                fontSize: "0.8rem",
-                background: status === "Connected" ? "#14532d" : "#450a0a",
-                color: status === "Connected" ? "#4ade80" : "#f87171",
-                border: `1px solid ${status === "Connected" ? "#16a34a" : "#dc2626"}`,
-              }}
-            >
-              {status === "Connected" ? "● " : "○ "}
-              {status}
+          </div>
+
+          <div style={{ borderTop: "1px solid #1f2937", paddingTop: "1rem" }}>
+            <div style={subLabelStyle}>Emergency Safety Interlock</div>
+            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => sendControlRequest("/api/control/estop", { action: "trigger" }, "Emergency stop")}
+                style={{
+                  ...actionBtnStyle("#dc2626"),
+                  fontWeight: 700,
+                  letterSpacing: "0.03em",
+                }}
+              >
+                EMERGENCY STOP
+              </button>
+              <button
+                type="button"
+                disabled={!deviceOnline || (!estopLatched && !faultLockout) || busyAction !== null}
+                onClick={() => sendControlRequest("/api/control/estop", { action: "reset" }, "Reset interlock")}
+                style={actionBtnStyle("#d97706")}
+              >
+                Reset Latch
+              </button>
             </div>
           </div>
         </div>
 
-        {/* Alert Banner */}
-        {alert && (
-          <div
-            style={{
-              background: "#450a0a",
-              border: "1px solid #dc2626",
-              borderRadius: "10px",
-              padding: "14px 20px",
-              marginBottom: "1.5rem",
-              color: "#fca5a5",
-              fontWeight: 500,
-              animation: "pulse 2s infinite",
-            }}
-          >
-            SYSTEM ALERT — Temperature or humidity outside safe range
+        {/* Threshold & Safety Timer Config */}
+        <div style={panelStyle}>
+          <div style={panelHeaderStyle}>
+            <h2 style={panelTitleStyle}>Irrigation Configuration</h2>
+            <span style={{ fontSize: "0.75rem", color: "#64748b" }}>
+              Live: {thrLow}%–{thrHigh}% / {maxDuration}s / {cooldownDuration}s
+            </span>
           </div>
-        )}
 
-        {/* Stat Cards */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-            gap: "1rem",
-            marginBottom: "2rem",
-          }}
-        >
-          <StatCard
-            label="Temperature"
-            value={data ? `${data.temperature}C` : "--"}
-            sub={data ? `Avg: ${data.avg_temp}C` : "Waiting..."}
-            accent={alert ? "#ef4444" : "#22c55e"}
-          />
-          <StatCard
-            label="Humidity"
-            value={data ? `${data.humidity}%` : "--"}
-            sub={data ? `Avg: ${data.avg_hum}%` : "Waiting..."}
-            accent={alert ? "#ef4444" : "#3b82f6"}
-          />
-          <StatCard
-            label="Status"
-            value={alert ? "ALERT" : "Stable"}
-            sub={alert ? "Check greenhouse" : "All within range"}
-            accent={alert ? "#ef4444" : "#22c55e"}
-          />
-          <StatCard
-            label="Button"
-            value={data?.button === 1 ? "Pressed" : "Idle"}
-            sub="LCD average toggle"
-            accent="#a78bfa"
-          />
-        </div>
-
-        {/* Live Chart */}
-        <div
-          style={{
-            background: "#1e2130",
-            border: "1px solid #2d3148",
-            borderRadius: "12px",
-            padding: "1.5rem",
-            marginBottom: "2rem",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: "1.25rem",
-            }}
-          >
-            <h2 style={{ margin: 0, fontSize: "1rem", color: "#94a3b8" }}>
-              Live Environmental Trends
-            </h2>
-            <button
-              onClick={toggleAnalytics}
-              style={{
-                background: showAnalytics ? "#22c55e" : "#1e2130",
-                border: "1px solid #475569",
-                borderRadius: "6px",
-                color: showAnalytics ? "#fff" : "#94a3b8",
-                cursor: "pointer",
-                fontSize: "0.75rem",
-                padding: "6px 14px",
-              }}
-            >
-              {showAnalytics ? "Hide Analytics" : "Show Analytics"}
-            </button>
-          </div>
-          <div style={{ width: "100%", height: 250 }}>
-            {history.length === 0 ? (
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "center",
-                  alignItems: "center",
-                  height: "100%",
-                  color: "#475569",
-                }}
-              >
-                Awaiting data streaming to draw charts...
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={history}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#2d3148" />
-                  <XAxis dataKey="time" stroke="#64748b" style={{ fontSize: "0.75rem" }} />
-                  <YAxis stroke="#64748b" style={{ fontSize: "0.75rem" }} />
-                  <Tooltip
-                    contentStyle={{
-                      background: "#161827",
-                      border: "1px solid #2d3148",
-                      borderRadius: "6px",
-                    }}
-                  />
-                  <Line type="monotone" dataKey="temperature" name="Temp (C)" stroke="#22c55e" strokeWidth={2} dot={false} />
-                  <Line type="monotone" dataKey="humidity" name="Hum (%)" stroke="#3b82f6" strokeWidth={2} dot={false} />
-                </LineChart>
-              </ResponsiveContainer>
-            )}
-          </div>
-        </div>
-
-        {/* Analytics Section */}
-        {showAnalytics && (
-          <div
-            style={{
-              background: "#1e2130",
-              border: "1px solid #2d3148",
-              borderRadius: "12px",
-              padding: "1.5rem",
-              marginBottom: "2rem",
-            }}
-          >
-            <h2 style={{ margin: "0 0 1.25rem", fontSize: "1rem", color: "#94a3b8" }}>
-              Analytics Dashboard
-            </h2>
-
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(400px, 1fr))",
-                gap: "1.5rem",
-              }}
-            >
-              {/* Hourly Trends Chart */}
-              <div
-                style={{
-                  background: "#161827",
-                  border: "1px solid #2d3148",
-                  borderRadius: "10px",
-                  padding: "1rem",
-                }}
-              >
-                <h3 style={{ margin: "0 0 1rem", fontSize: "0.85rem", color: "#94a3b8" }}>
-                  24-Hour Temperature Trends (Hourly)
-                </h3>
-                {hourlyData.length > 0 ? (
-                  <ResponsiveContainer width="100%" height={250}>
-                    <BarChart data={hourlyData}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#2d3148" />
-                      <XAxis
-                        dataKey="hour"
-                        stroke="#64748b"
-                        tick={{ fontSize: 10 }}
-                        tickFormatter={(val) => {
-                          const d = new Date(val);
-                          return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-                        }}
-                      />
-                      <YAxis stroke="#64748b" style={{ fontSize: "0.75rem" }} />
-                      <Tooltip
-                        contentStyle={{
-                          background: "#161827",
-                          border: "1px solid #2d3148",
-                          borderRadius: "6px",
-                        }}
-                      />
-                      <Legend />
-                      <Bar dataKey="avg_temp" name="Avg Temp (C)" fill="#22c55e" />
-                      <Bar dataKey="max_temp" name="Max Temp (C)" fill="#ef4444" />
-                    </BarChart>
-                  </ResponsiveContainer>
-                ) : (
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      height: 250,
-                      color: "#475569",
-                    }}
-                  >
-                    Loading hourly data...
-                  </div>
-                )}
-              </div>
-
-              {/* Alert Distribution Pie Chart */}
-              <div
-                style={{
-                  background: "#161827",
-                  border: "1px solid #2d3148",
-                  borderRadius: "10px",
-                  padding: "1rem",
-                }}
-              >
-                <h3 style={{ margin: "0 0 1rem", fontSize: "0.85rem", color: "#94a3b8" }}>
-                  Alert Distribution (Last 7 Days)
-                </h3>
-                {alertDistribution && alertDistribution.total_readings > 0 ? (
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-                    <ResponsiveContainer width="100%" height={250}>
-                      <PieChart>
-                        <Pie
-                          data={[
-                            {
-                              name: "Normal",
-                              value:
-                                alertDistribution.total_readings -
-                                (alertDistribution.alert_readings ?? 0),
-                            },
-                            { name: "Alert", value: alertDistribution.alert_readings ?? 0 },
-                          ]}
-                          cx="50%"
-                          cy="50%"
-                          innerRadius={60}
-                          outerRadius={100}
-                          paddingAngle={5}
-                          dataKey="value"
-                          label={({ name, percent }) =>
-                            `${name} ${(percent * 100).toFixed(0)}%`
-                          }
-                        >
-                          {[0, 1].map((index) => (
-                            <Cell key={`cell-${index}`} fill={PIE_COLORS[index]} />
-                          ))}
-                        </Pie>
-                        <Tooltip />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
-                ) : (
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      height: 250,
-                      color: "#475569",
-                    }}
-                  >
-                    Loading alert distribution...
-                  </div>
-                )}
-              </div>
-
-              {/* Temperature Distribution */}
-              <div
-                style={{
-                  background: "#161827",
-                  border: "1px solid #2d3148",
-                  borderRadius: "10px",
-                  padding: "1rem",
-                }}
-              >
-                <h3 style={{ margin: "0 0 1rem", fontSize: "0.85rem", color: "#94a3b8" }}>
-                  Temperature Distribution (Last 24 Hours)
-                </h3>
-                {tempDistribution.length > 0 ? (
-                  <ResponsiveContainer width="100%" height={250}>
-                    <BarChart data={tempDistribution}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#2d3148" />
-                      <XAxis
-                        dataKey="temp_bucket"
-                        stroke="#64748b"
-                        tick={{ fontSize: 10 }}
-                        label={{
-                          value: "Temperature (C)",
-                          position: "insideBottom",
-                          offset: -5,
-                          style: { fill: "#64748b", fontSize: 12 },
-                        }}
-                      />
-                      <YAxis stroke="#64748b" style={{ fontSize: "0.75rem" }} />
-                      <Tooltip
-                        contentStyle={{
-                          background: "#161827",
-                          border: "1px solid #2d3148",
-                          borderRadius: "6px",
-                        }}
-                      />
-                      <Bar dataKey="count" name="Readings" fill="#3b82f6" />
-                    </BarChart>
-                  </ResponsiveContainer>
-                ) : (
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      height: 250,
-                      color: "#475569",
-                    }}
-                  >
-                    Loading temperature distribution...
-                  </div>
-                )}
-              </div>
-
-              {/* Threshold Breach List */}
-              <div
-                style={{
-                  background: "#161827",
-                  border: "1px solid #2d3148",
-                  borderRadius: "10px",
-                  padding: "1rem",
-                }}
-              >
-                <h3 style={{ margin: "0 0 1rem", fontSize: "0.85rem", color: "#94a3b8" }}>
-                  Threshold Breaches (Last 24 Hours)
-                </h3>
-                {breachData.length > 0 ? (
-                  <div style={{ maxHeight: 250, overflowY: "auto" }}>
-                    <table
-                      style={{
-                        width: "100%",
-                        borderCollapse: "collapse",
-                        fontSize: "0.75rem",
-                      }}
-                    >
-                      <thead>
-                        <tr style={{ background: "#1e2130" }}>
-                          <th style={{ padding: "8px", textAlign: "left", color: "#64748b" }}>Time</th>
-                          <th style={{ padding: "8px", textAlign: "left", color: "#64748b" }}>Temp</th>
-                          <th style={{ padding: "8px", textAlign: "left", color: "#64748b" }}>Hum</th>
-                          <th style={{ padding: "8px", textAlign: "left", color: "#64748b" }}>Type</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {breachData.map((row, i) => (
-                          <tr
-                            key={i}
-                            style={{
-                              borderTop: "1px solid #2d3148",
-                              background: i % 2 === 0 ? "transparent" : "#1e2130",
-                            }}
-                          >
-                            <td style={{ padding: "8px", color: "#94a3b8" }}>
-                              {new Date(row.timestamp).toLocaleTimeString()}
-                            </td>
-                            <td style={{ padding: "8px", color: "#f87171" }}>{row.temperature}C</td>
-                            <td style={{ padding: "8px", color: "#60a5fa" }}>{row.humidity}%</td>
-                            <td style={{ padding: "8px" }}>
-                              <span
-                                style={{
-                                  padding: "2px 8px",
-                                  borderRadius: "4px",
-                                  fontSize: "0.7rem",
-                                  background: row.breach_type === "temp_high" ? "#450a0a" : "#0a2a45",
-                                  color: row.breach_type === "temp_high" ? "#fca5a5" : "#93c5fd",
-                                }}
-                              >
-                                {row.breach_type === "temp_high" ? "Temp High" : "Hum Low"}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      height: 250,
-                      color: "#475569",
-                    }}
-                  >
-                    No breaches detected in the last 24 hours
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Control Panel */}
-        <div
-          style={{
-            background: "#1e2130",
-            border: "1px solid #2d3148",
-            borderRadius: "12px",
-            padding: "1.5rem",
-            marginBottom: "2rem",
-          }}
-        >
-          <h2 style={{ margin: "0 0 1.25rem", fontSize: "1rem", color: "#94a3b8" }}>
-            Hardware Controls
-          </h2>
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-              gap: "1.25rem",
+              gridTemplateColumns: "1fr 1fr",
+              gap: "0.85rem",
+              marginBottom: "1rem",
             }}
           >
-            {/* Buzzer */}
-            <ControlCard title="Buzzer">
-              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                <CtrlBtn
-                  label={buzzerOn ? "Turn Buzzer OFF" : "Turn Buzzer ON"}
-                  color={buzzerOn ? "#dc2626" : "#16a34a"}
-                  onClick={handleBuzzerToggle}
-                />
-                <CtrlBtn label="Set to Auto" color="#475569" onClick={handleBuzzerAuto} />
-              </div>
-              <p style={{ margin: "8px 0 0", fontSize: "0.75rem", color: "#64748b" }}>
-                {data?.buzzer_manual ? "Manual mode" : "Auto mode — follows alert state"}
-              </p>
-            </ControlCard>
-
-            {/* LED Override */}
-            <ControlCard title="LED Override">
-              <div style={{ display: "flex", gap: "12px", marginBottom: "10px" }}>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    fontSize: "0.85rem",
-                    cursor: "pointer",
-                  }}
-                >
-                  <input type="checkbox" checked={ledRed} onChange={(e) => setLedRed(e.target.checked)} />
-                  <span style={{ color: "#f87171" }}>Red LED</span>
-                </label>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    fontSize: "0.85rem",
-                    cursor: "pointer",
-                  }}
-                >
-                  <input type="checkbox" checked={ledGreen} onChange={(e) => setLedGreen(e.target.checked)} />
-                  <span style={{ color: "#4ade80" }}>Green LED</span>
-                </label>
-              </div>
-              <div style={{ display: "flex", gap: "8px" }}>
-                <CtrlBtn label="Apply" color="#2563eb" onClick={handleLedOverride} />
-                <CtrlBtn label="Set to Auto" color="#475569" onClick={handleLedAuto} />
-              </div>
-              <p style={{ margin: "8px 0 0", fontSize: "0.75rem", color: "#64748b" }}>
-                {data?.led_manual ? "Manual mode" : "Auto mode — follows alert state"}
-              </p>
-            </ControlCard>
-
-            {/* Thresholds */}
-            <ControlCard title="Alert Thresholds">
-              <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                    <div style={{ display: "flex", flexDirection: "column", width: "110px" }}>
-                      <span style={{ fontSize: "0.8rem", color: "#94a3b8" }}>Temp (C) max</span>
-                      <span style={{ fontSize: "0.7rem", color: "#64748b" }}>Live: {liveThrTemp}C</span>
-                    </div>
-                    <input type="range" min="10" max="50" step="0.5" value={draftThrTemp} onChange={(e) => setDraftThrTemp(e.target.value)} style={{ width: "70px" }} />
-                    <input type="number" value={draftThrTemp} step="0.5" onChange={(e) => setDraftThrTemp(e.target.value)} style={inputStyle} />
-                    <CtrlBtn label="Set" color="#d97706" onClick={handleThrTemp} small />
-                  </div>
-                </div>
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                    <div style={{ display: "flex", flexDirection: "column", width: "110px" }}>
-                      <span style={{ fontSize: "0.8rem", color: "#94a3b8" }}>Hum (%) min</span>
-                      <span style={{ fontSize: "0.7rem", color: "#64748b" }}>Live: {liveThrHum}%</span>
-                    </div>
-                    <input type="range" min="10" max="90" step="1" value={draftThrHum} onChange={(e) => setDraftThrHum(e.target.value)} style={{ width: "70px" }} />
-                    <input type="number" value={draftThrHum} step="1" onChange={(e) => setDraftThrHum(e.target.value)} style={inputStyle} />
-                    <CtrlBtn label="Set" color="#d97706" onClick={handleThrHum} small />
-                  </div>
-                </div>
-                <div style={{ marginTop: "6px", borderTop: "1px solid #2d3148", paddingTop: "8px" }}>
-                  <p style={{ margin: "0 0 6px", fontSize: "0.7rem", color: "#64748b", textTransform: "uppercase" }}>
-                    Quick Demo Presets
-                  </p>
-                  <div style={{ display: "flex", gap: "6px" }}>
-                    <button onClick={() => applyPreset(35.0, 40.0)} style={presetBtnStyle}>Optimal</button>
-                    <button onClick={() => applyPreset(22.0, 80.0)} style={presetBtnStyle}>Trigger Alert</button>
-                  </div>
-                </div>
-              </div>
-            </ControlCard>
-
-            {/* LCD Message */}
-            <ControlCard title="LCD Message">
-              <input
-                type="text"
-                maxLength={16}
-                value={lcdMsg}
-                placeholder="Max 16 characters..."
-                onChange={(e) => setLcdMsg(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleLcdSend()}
-                style={{ ...inputStyle, width: "100%", marginBottom: "10px" }}
-              />
-              <CtrlBtn label="Send to LCD" color="#7c3aed" onClick={handleLcdSend} />
-              <p style={{ margin: "8px 0 0", fontSize: "0.75rem", color: "#64748b" }}>
-                Displays for 5 seconds then reverts
-              </p>
-            </ControlCard>
+            <ConfigField
+              label="Threshold Low (%)"
+              value={draftLow}
+              onChange={setDraftLow}
+              min={0}
+              max={99}
+            />
+            <ConfigField
+              label="Threshold High (%)"
+              value={draftHigh}
+              onChange={setDraftHigh}
+              min={1}
+              max={100}
+            />
+            <ConfigField
+              label="Max Duration (s)"
+              value={draftMaxDur}
+              onChange={setDraftMaxDur}
+              min={1}
+              max={600}
+            />
+            <ConfigField
+              label="Cooldown (s)"
+              value={draftCooldown}
+              onChange={setDraftCooldown}
+              min={0}
+              max={3600}
+            />
           </div>
+
+          <button
+            type="button"
+            disabled={!deviceOnline || busyAction !== null}
+            onClick={handleSaveConfig}
+            style={actionBtnStyle("#2563eb")}
+          >
+            Apply Configuration
+          </button>
+          <p style={{ margin: "10px 0 0", fontSize: "0.76rem", color: "#64748b" }}>
+            Hard safety limits (max duration, dry-run interlock, E-stop) remain enforced on the ESP32 even if Wi-Fi drops.
+          </p>
         </div>
+      </section>
 
-        {/* History Table */}
-        <div
-          style={{
-            background: "#1e2130",
-            borderRadius: "12px",
-            border: "1px solid #2d3148",
-            overflow: "hidden",
-            marginBottom: "2rem",
-          }}
-        >
-          <div style={{ padding: "1rem 1.5rem", borderBottom: "1px solid #2d3148" }}>
-            <h2 style={{ margin: 0, fontSize: "1rem", color: "#94a3b8" }}>Recent Readings</h2>
-          </div>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.875rem" }}>
+      {/* Watering History Table */}
+      <section style={panelStyle}>
+        <div style={panelHeaderStyle}>
+          <h2 style={panelTitleStyle}>Watering Event History</h2>
+          <button
+            type="button"
+            onClick={fetchWateringHistory}
+            style={{
+              background: "#1f2937",
+              border: "1px solid #334155",
+              color: "#cbd5e1",
+              borderRadius: "6px",
+              padding: "4px 10px",
+              fontSize: "0.75rem",
+              cursor: "pointer",
+            }}
+          >
+            Refresh
+          </button>
+        </div>
+        <div style={{ overflowX: "auto" }}>
+          <table style={tableStyle}>
             <thead>
-              <tr style={{ background: "#161827" }}>
-                {["Time", "Temp (C)", "Humidity (%)", "Status"].map((h) => (
-                  <th key={h} style={{ padding: "10px 16px", textAlign: "left", color: "#64748b", fontWeight: 500 }}>
-                    {h}
+              <tr style={{ background: "#111827" }}>
+                {["Start", "End", "Duration", "Trigger", "Stop Reason"].map((col) => (
+                  <th key={col} style={thStyle}>
+                    {col}
                   </th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {history.length === 0 ? (
+              {wateringEvents.length === 0 ? (
                 <tr>
-                  <td colSpan={4} style={{ padding: "20px 16px", color: "#475569", textAlign: "center" }}>
-                    Waiting for data...
+                  <td colSpan={5} style={{ ...tdStyle, textAlign: "center", color: "#64748b" }}>
+                    No watering events recorded yet.
                   </td>
                 </tr>
               ) : (
-                [...history].reverse().map((row, i) => (
-                  <tr
-                    key={i}
-                    style={{
-                      borderTop: "1px solid #2d3148",
-                      background: i % 2 === 0 ? "transparent" : "#161827",
-                    }}
-                  >
-                    <td style={{ padding: "10px 16px", color: "#94a3b8" }}>{row.time}</td>
-                    <td style={{ padding: "10px 16px", color: row.alert ? "#f87171" : "#4ade80" }}>
-                      {row.temperature}
+                wateringEvents.map((ev) => (
+                  <tr key={ev.id} style={{ borderTop: "1px solid #1f2937" }}>
+                    <td style={tdStyle}>{formatDateTime(ev.start_time)}</td>
+                    <td style={tdStyle}>{ev.end_time ? formatDateTime(ev.end_time) : "Running..."}</td>
+                    <td style={tdStyle}>
+                      {ev.duration_seconds !== null && ev.duration_seconds !== undefined
+                        ? `${ev.duration_seconds}s`
+                        : "--"}
                     </td>
-                    <td style={{ padding: "10px 16px", color: row.alert ? "#f87171" : "#60a5fa" }}>
-                      {row.humidity}
-                    </td>
-                    <td style={{ padding: "10px 16px" }}>
+                    <td style={tdStyle}>
                       <span
                         style={{
-                          padding: "2px 10px",
-                          borderRadius: "12px",
-                          fontSize: "0.75rem",
-                          background: row.alert ? "#450a0a" : "#14532d",
-                          color: row.alert ? "#fca5a5" : "#4ade80",
+                          padding: "2px 8px",
+                          borderRadius: "10px",
+                          fontSize: "0.72rem",
+                          background: ev.trigger_type === "manual" ? "#3b0764" : "#082f49",
+                          color: ev.trigger_type === "manual" ? "#d8b4fe" : "#7dd3fc",
                         }}
                       >
-                        {row.alert ? "ALERT" : "Stable"}
+                        {ev.trigger_type}
                       </span>
+                    </td>
+                    <td style={tdStyle}>
+                      {ev.stop_reason ? (
+                        <span
+                          style={{
+                            padding: "2px 8px",
+                            borderRadius: "10px",
+                            fontSize: "0.72rem",
+                            background:
+                              ev.stop_reason === "threshold_met"
+                                ? "#14532d"
+                                : ev.stop_reason === "estop" || ev.stop_reason === "sensor_fault" || ev.stop_reason === "pump_fault"
+                                  ? "#450a0a"
+                                  : "#451a03",
+                            color:
+                              ev.stop_reason === "threshold_met"
+                                ? "#86efac"
+                                : ev.stop_reason === "estop" || ev.stop_reason === "sensor_fault" || ev.stop_reason === "pump_fault"
+                                  ? "#fca5a5"
+                                  : "#fde68a",
+                          }}
+                        >
+                          {STOP_REASON_LABELS[ev.stop_reason] || ev.stop_reason}
+                        </span>
+                      ) : (
+                        <span style={{ color: "#4ade80", fontSize: "0.75rem" }}>In progress</span>
+                      )}
                     </td>
                   </tr>
                 ))
@@ -949,126 +822,202 @@ export default function GreenhouseDashboard() {
             </tbody>
           </table>
         </div>
+      </section>
 
-        {/* System Status Footer */}
-        {(data?.wifi_rssi || data?.uptime || data?.free_heap) && (
-          <div
-            style={{
-              background: "#1e2130",
-              border: "1px solid #2d3148",
-              borderRadius: "10px",
-              padding: "0.75rem 1.25rem",
-              display: "flex",
-              gap: "1.5rem",
-              flexWrap: "wrap",
-              fontSize: "0.8rem",
-              color: "#94a3b8",
-            }}
-          >
-            {data.wifi_rssi && <span>WiFi: {data.wifi_rssi} dBm</span>}
-            {data.uptime !== undefined && <span>Uptime: {data.uptime}s</span>}
-            {data.free_heap && <span>Free heap: {data.free_heap} KB</span>}
-          </div>
-        )}
-      </div>
-    </>
-  );
-}
-
-// ==========================================================================
-// Reusable styled sub-components
-// ==========================================================================
-function StatCard({ label, value, sub, accent }) {
-  return (
-    <div
-      style={{
-        background: "#1e2130",
-        border: `1px solid ${accent}33`,
-        borderRadius: "12px",
-        padding: "1.25rem",
-      }}
-    >
-      <p
+      {/* Footer Telemetry */}
+      <footer
         style={{
-          margin: "0 0 8px",
+          background: "#131722",
+          border: "1px solid #1f2937",
+          borderRadius: "10px",
+          padding: "0.75rem 1.25rem",
+          display: "flex",
+          gap: "1.5rem",
+          flexWrap: "wrap",
           fontSize: "0.8rem",
-          color: "#64748b",
-          textTransform: "uppercase",
-          letterSpacing: "0.05em",
+          color: "#94a3b8",
         }}
       >
-        {label}
-      </p>
-      <p style={{ margin: "0 0 4px", fontSize: "2rem", fontWeight: 600, color: accent }}>
-        {value}
-      </p>
-      <p style={{ margin: 0, fontSize: "0.8rem", color: "#475569" }}>{sub}</p>
+        <span>Device: {backendStatus?.device_id || live?.device_id || "agriedge-01"}</span>
+        <span>Last seen: {secondsAgo !== null ? `${secondsAgo}s ago` : "Never"}</span>
+        {live?.wifi_rssi !== undefined && <span>Wi-Fi: {live.wifi_rssi} dBm</span>}
+        {live?.uptime !== undefined && <span>Uptime: {live.uptime}s</span>}
+        {live?.free_heap !== undefined && <span>Free Heap: {live.free_heap} KB</span>}
+      </footer>
     </div>
   );
 }
 
-function ControlCard({ title, children }) {
+// ==========================================================================
+// Sub-components & Shared Styles
+// ==========================================================================
+function Badge({ label, bg, color, border }) {
   return (
-    <div
+    <span
       style={{
-        background: "#161827",
-        border: "1px solid #2d3148",
-        borderRadius: "10px",
-        padding: "1rem",
-      }}
-    >
-      <p
-        style={{
-          margin: "0 0 12px",
-          fontSize: "0.8rem",
-          color: "#64748b",
-          textTransform: "uppercase",
-          letterSpacing: "0.05em",
-        }}
-      >
-        {title}
-      </p>
-      {children}
-    </div>
-  );
-}
-
-function CtrlBtn({ label, color, onClick, small }) {
-  return (
-    <button
-      onClick={onClick}
-      style={{
-        background: color,
-        border: "none",
-        borderRadius: "6px",
-        cursor: "pointer",
-        color: "#fff",
-        fontWeight: 500,
-        padding: small ? "5px 12px" : "8px 16px",
-        fontSize: small ? "0.75rem" : "0.85rem",
+        padding: "5px 12px",
+        borderRadius: "999px",
+        fontSize: "0.74rem",
+        fontWeight: 600,
+        letterSpacing: "0.03em",
+        background: bg,
+        color,
+        border: `1px solid ${border}`,
       }}
     >
       {label}
-    </button>
+    </span>
   );
 }
 
-const inputStyle = {
-  background: "#0f1117",
-  border: "1px solid #2d3148",
-  borderRadius: "6px",
-  color: "#e2e8f0",
-  padding: "6px 10px",
-  fontSize: "0.85rem",
-  width: "80px",
+function Banner({ bg, border, color, text, pulse }) {
+  return (
+    <div
+      style={{
+        background: bg,
+        border: `1px solid ${border}`,
+        color,
+        borderRadius: "10px",
+        padding: "12px 16px",
+        marginBottom: "1rem",
+        fontSize: "0.875rem",
+        fontWeight: 500,
+        animation: pulse ? "pulse 2s infinite" : undefined,
+      }}
+    >
+      {text}
+    </div>
+  );
+}
+
+function KpiCard({ label, value, sub, accent }) {
+  return (
+    <div
+      style={{
+        background: "#131722",
+        border: `1px solid ${accent}44`,
+        borderRadius: "12px",
+        padding: "1.1rem 1.25rem",
+      }}
+    >
+      <p style={{ margin: "0 0 6px", fontSize: "0.75rem", color: "#94a3b8", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+        {label}
+      </p>
+      <p style={{ margin: "0 0 4px", fontSize: "1.8rem", fontWeight: 700, color: accent }}>
+        {value}
+      </p>
+      <p style={{ margin: 0, fontSize: "0.76rem", color: "#64748b" }}>{sub}</p>
+    </div>
+  );
+}
+
+function ConfigField({ label, value, onChange, min, max }) {
+  return (
+    <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "0.78rem", color: "#94a3b8" }}>
+      {label}
+      <input
+        type="number"
+        min={min}
+        max={max}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        style={{
+          background: "#0b0e14",
+          border: "1px solid #334155",
+          borderRadius: "6px",
+          color: "#f8fafc",
+          padding: "8px 10px",
+          fontSize: "0.9rem",
+        }}
+      />
+    </label>
+  );
+}
+
+const panelStyle = {
+  background: "#131722",
+  border: "1px solid #1f2937",
+  borderRadius: "12px",
+  padding: "1.25rem",
+  marginBottom: "1.5rem",
 };
 
-const presetBtnStyle = {
-  background: "#1e2130",
-  border: "1px solid #475569",
-  borderRadius: "4px",
-  color: "#94a3b8",
-  cursor: "pointer",
-  fontSize: "0.7rem",
-  padding: "4px 8px",
+const panelHeaderStyle = {
+  display: "flex",
+  justifyContent: "space-between",
+  alignItems: "center",
+  flexWrap: "wrap",
+  gap: "0.5rem",
+  marginBottom: "1rem",
 };
+
+const panelTitleStyle = {
+  margin: 0,
+  fontSize: "1rem",
+  fontWeight: 600,
+  color: "#f1f5f9",
+};
+
+const subLabelStyle = {
+  fontSize: "0.75rem",
+  color: "#94a3b8",
+  textTransform: "uppercase",
+  letterSpacing: "0.04em",
+  marginBottom: "8px",
+};
+
+const emptyChartStyle = {
+  height: "100%",
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  color: "#64748b",
+  fontSize: "0.875rem",
+};
+
+const tableStyle = {
+  width: "100%",
+  borderCollapse: "collapse",
+  fontSize: "0.85rem",
+};
+
+const thStyle = {
+  padding: "10px 14px",
+  textAlign: "left",
+  color: "#94a3b8",
+  fontWeight: 600,
+  fontSize: "0.75rem",
+  textTransform: "uppercase",
+  letterSpacing: "0.04em",
+};
+
+const tdStyle = {
+  padding: "10px 14px",
+  color: "#cbd5e1",
+};
+
+function actionBtnStyle(bg) {
+  return {
+    background: bg,
+    color: "#fff",
+    border: "none",
+    borderRadius: "6px",
+    padding: "9px 16px",
+    fontSize: "0.85rem",
+    fontWeight: 600,
+    cursor: "pointer",
+  };
+}
+
+function toggleBtnStyle(active, activeColor) {
+  return {
+    background: active ? activeColor : "#1f2937",
+    color: active ? "#fff" : "#94a3b8",
+    border: `1px solid ${active ? activeColor : "#334155"}`,
+    borderRadius: "6px",
+    padding: "8px 18px",
+    fontSize: "0.82rem",
+    fontWeight: 600,
+    cursor: "pointer",
+  };
+}
